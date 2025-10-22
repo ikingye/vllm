@@ -1,52 +1,78 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from array import array
-from dataclasses import dataclass
-from typing import Optional
+# 采样元数据模块：管理模型推理过程中的采样相关元数据
+# 该模块负责创建和管理采样过程中需要的各种元数据，包括序列信息、
+# 采样参数、token索引等，是模型执行器的重要组成部分
 
-import torch
+from array import array  # 数组类型，用于高效的数值存储
+from dataclasses import dataclass  # 数据类装饰器，用于创建简单的数据结构
+from typing import Optional  # 类型提示
 
-from vllm.sampling_params import SamplingParams, SamplingType
+import torch  # PyTorch深度学习框架
+
+# vLLM相关导入
+from vllm.sampling_params import SamplingParams, SamplingType  # 采样参数和类型
 from vllm.sequence import (VLLM_TOKEN_ID_ARRAY_TYPE, SequenceData,
-                           SequenceGroupMetadata)
+                           SequenceGroupMetadata)  # 序列相关类型
 from vllm.utils import (PyObjectCache, async_tensor_h2d,
-                        is_pin_memory_available, make_tensor_with_pad)
+                        is_pin_memory_available, make_tensor_with_pad)  # 工具函数
 
+# 采样精度常量：用于数值稳定性
 _SAMPLING_EPS = 1e-5
 
 
 @dataclass
 class SequenceGroupToSample:
-    # |---------- N-1 iteration --------|
-    # |---------------- N iteration ---------------------|
-    # |- tokenA -|......................|-- newTokens ---|
-    # |---------- context_len ----------|
-    # |-------------------- seq_len ----------------------|
-    #                                   |-- query_len ---|
+    """序列组采样信息：封装单个序列组的采样相关数据
 
-    # Sequence ids for the sequence group in a previous step.
+    该类包含了一个序列组在采样过程中需要的所有信息，包括序列ID、
+    采样参数、序列数据、长度信息等。用于在模型前向传播时提供
+    必要的上下文信息。
+
+    序列长度示意图:
+        |---------- N-1 iteration --------|
+        |---------------- N iteration ---------------------|
+        |- tokenA -|......................|-- newTokens ---|
+        |---------- context_len ----------|
+        |-------------------- seq_len ----------------------|
+        |                                   |-- query_len ---|
+
+    属性:
+        seq_ids: 序列组中所有序列的ID列表
+        sampling_params: 采样参数，控制生成行为
+        seq_data: 序列ID到序列数据的映射字典
+        seq_len: 序列总长度（历史token + 新token），解码阶段为None
+        query_len: 当前步骤需要计算的新查询token长度，解码阶段为None
+        generator: 用于采样的随机数生成器
+        is_prompt: 是否为预填充阶段，True表示预填充，False表示解码
+        prompt_logprob_indices: 用于计算提示logprob的查询token索引列表
+        sample_indices: 用于采样的token索引列表
+    """
+    # 序列组中所有序列的ID列表
     seq_ids: list[int]
+    # 采样参数，控制生成行为（温度、top-p等）
     sampling_params: SamplingParams
-    # seq_id -> sequence data.
+    # 序列ID到序列数据的映射字典，包含每个序列的详细信息
     seq_data: dict[int, SequenceData]
-    # The length of the sequence (all tokens seen in the past + new token to
-    # compute attention) of the sequence group. None if it is in a decode
-    # stage.
+    # 序列总长度（所有历史token + 新token用于计算注意力）
+    # 解码阶段为None，因为解码时序列长度固定
     seq_len: Optional[int]
-    # The length of new query tokens to compute in the current step. None if it
-    # is in a decode stage. The length of query_len <= seq_len if chunked
-    # prefill is enabled.
+    # 当前步骤需要计算的新查询token长度
+    # 解码阶段为None，因为解码时每次只处理一个token
+    # 如果启用分块预填充，query_len <= seq_len
     query_len: Optional[int]
-    # A random number generator for sampling.
+    # 用于采样的随机数生成器，确保结果可重现
     generator: Optional[torch.Generator]
-    # True if the sequence group is in prefill stage. False if it is in a
-    # decode stage.
+    # 序列组是否处于预填充阶段
+    # True: 预填充阶段，处理输入提示
+    # False: 解码阶段，生成新token
     is_prompt: bool
-    # Query token indices from logits. to compute prompt logprob. Empty if
-    # prompt logprob is not required.
+    # 用于计算提示logprob的查询token索引列表
+    # 如果不需要计算提示logprob，则为空列表
     prompt_logprob_indices: list[int]
-    # Sample token indices from logits. Empty if sampling is not required.
+    # 用于采样的token索引列表
+    # 如果不需要采样，则为空列表
     sample_indices: list[int]
 
     @property
@@ -168,6 +194,7 @@ class SamplingMetadata:
             target_device=device,
             pin_memory=pin_memory,
         )
+        # 关键索引推进到目标设备，减少后续GPU gather的冗余等待
         categorized_sample_indices = {
             t:
             async_tensor_h2d(
@@ -232,7 +259,7 @@ def _prepare_seq_groups(
     # A list of token indices to sample/compute logprob. It is used to
     # prune the outcome logits from the model for the performance.
     selected_token_indices: list[int] = []
-    # Used for selected_token_indices.
+    # 模型输出的扁平索引游标：指向当前批次logits中的下一段位置
     model_output_idx = 0
 
     # Sampling type -> (
@@ -242,8 +269,7 @@ def _prepare_seq_groups(
         t: []
         for t in SamplingType
     }
-    # Index of logits to compute logprob. Logits include both prompt logprob
-    # and sample logprob indices.
+    # 记录裁剪后logits数组中的位置，便于重建prompt/sample索引
     logit_idx = 0
     # Total number of prompts from given sequence groups.
     num_prompts = 0
@@ -252,6 +278,7 @@ def _prepare_seq_groups(
         seq_ids = seq_group_metadata.seq_data.keys()
 
         if cache is not None:
+            # 复用上一轮构造的SequenceGroupToSample，避免频繁分配Python对象
             sample_obj = cache.get_cached_seq_group_to_sample(len(seq_ids))
 
             for j, seq_id in enumerate(seq_ids):
@@ -294,9 +321,11 @@ def _prepare_seq_groups(
             prompt_logprob_len = 0
             query_len = query_lens[i] if query_lens is not None and len(
                 query_lens) > 0 else 1
+            # 解码阶段一次forward会为每条序列返回 query_len 个token，采样区间按序列数 * query_len 展开
             sample_len = len(seq_ids) * query_len if do_sample else 0
 
             if sampling_params.seed is not None and generators is not None:
+                # 解码阶段复用预先登记的生成器，确保跨步抽样可重现
                 generator = generators.get(seq_group_metadata.request_id)
 
         # Update indices to select from the model output.
@@ -309,10 +338,12 @@ def _prepare_seq_groups(
         """
 
         if sampling_params.prompt_logprobs is not None:
+            # 提前记录需要回读logprob的prompt位置，后续裁剪模型输出
             selected_token_indices.extend(
                 range(model_output_idx, model_output_idx + prompt_logprob_len))
         model_output_idx += prompt_logprob_len
         if do_sample:
+            # decode阶段的采样token同样追加到选中索引，减少GPU上无用计算
             selected_token_indices.extend(
                 range(model_output_idx, model_output_idx + sample_len))
         model_output_idx += sample_len
@@ -331,10 +362,12 @@ def _prepare_seq_groups(
         """
 
         if sampling_params.prompt_logprobs is not None:
+            # prompt_logprob_indices 指向裁剪后logits数组中的提示段，用于logprob回写
             prompt_logprob_indices.extend(
                 range(logit_idx, logit_idx + prompt_logprob_len))
             logit_idx += prompt_logprob_len
         if do_sample:
+            # 记录flatten后logits里的采样区间，供GPU侧裁剪并执行top-k/top-p
             sample_indices.extend(range(logit_idx, logit_idx + sample_len))
             categorized_sample_indices[sampling_params.sampling_type].extend(
                 list(range(logit_idx, logit_idx + sample_len)))
@@ -439,6 +472,7 @@ class SamplingTensors:
                 # their logprobs
                 query_len = seq_group.query_len
                 assert query_len is not None
+                # 仅对需要logprob的prompt片段累积温度/TopP等元数据，解码token另行处理
                 prefill_len = len(seq_group.prompt_logprob_indices)
                 temperatures += [temperature] * prefill_len
                 top_ps += [top_p] * prefill_len
@@ -451,6 +485,7 @@ class SamplingTensors:
             if seq_group.do_sample:
                 sample_lens = len(seq_group.sample_indices)
                 assert sample_lens >= len(seq_ids)
+                # 按采样token数重复拼接采样配置，方便后续一次性转Tensor送GPU
                 temperatures += [temperature] * sample_lens
                 top_ps += [top_p] * sample_lens
                 top_ks += [top_k] * sample_lens
@@ -465,6 +500,7 @@ class SamplingTensors:
                 sampling_params = seq_group.sampling_params
                 if (seq_group.is_prompt
                         and sampling_params.prompt_logprobs is not None):
+                    # 仅在需要logprob时收集prompt token，处罚项对提示token恒为0/1
                     prefill_len = len(seq_group.prompt_logprob_indices)
                     prompt_tokens.extend(
                         array(VLLM_TOKEN_ID_ARRAY_TYPE)

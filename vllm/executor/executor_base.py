@@ -51,8 +51,10 @@ class ExecutorBase(ABC):
         self.device_config = vllm_config.device_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
+        # 在派生类中完成具体的worker构建/进程拉起等工作
         self._init_executor()
         self.is_sleeping = False
+        # 记录当前挂起了哪些资源，唤醒时可选择性恢复
         self.sleeping_tags: set[str] = set()
 
     @abstractmethod
@@ -103,6 +105,7 @@ class ExecutorBase(ABC):
         appended to.
         """
         results = self.collective_rpc("determine_num_available_blocks")
+        # 多机环境下需取所有worker的最小可用值，保证批次规划一致
         a = min([r[0] for r in results])
         b = min([r[1] for r in results])
         return a, b
@@ -114,6 +117,7 @@ class ExecutorBase(ABC):
         logger.info("# %s blocks: %d, # CPU blocks: %d",
                     vllm.platforms.current_platform.device_name,
                     num_gpu_blocks, num_cpu_blocks)
+        # 估算在最大prompt长度下可并发的请求数量，用于判断吞吐极限
         max_concurrency = (num_gpu_blocks * self.cache_config.block_size /
                            self.model_config.max_model_len)
         logger.info("Maximum concurrency for %s tokens per request: %.2fx",
@@ -134,6 +138,7 @@ class ExecutorBase(ABC):
         def rpc_func(worker: WorkerBase) -> _R:
             return func(worker.get_model())
 
+        # 将`func`广播到所有worker执行，收集每个worker的返回值
         return self.collective_rpc(rpc_func)
 
     @cached_property  # Avoid unnecessary RPC calls
@@ -144,6 +149,7 @@ class ExecutorBase(ABC):
     def execute_model(
         self, execute_model_req: ExecuteModelRequest
     ) -> Optional[List[Union[SamplerOutput, PoolerOutput]]]:
+        # 将构建好的批次委托给底层worker执行一次模型前向
         output = self.collective_rpc("execute_model",
                                      args=(execute_model_req, ))
         return output[0]
@@ -181,6 +187,7 @@ class ExecutorBase(ABC):
             logger.warning("Executor is already sleeping.")
             return
         time_before_sleep = time.perf_counter()
+        # 通知所有worker进入低功耗/挂起模式，释放显存或线程
         self.collective_rpc("sleep", kwargs=dict(level=level))
         time_after_sleep = time.perf_counter()
         self.sleeping_tags = {"weights", "kv_cache"}
@@ -193,6 +200,7 @@ class ExecutorBase(ABC):
             logger.warning("Executor is not sleeping.")
             return
         if tags:
+            # 仅允许恢复当前确实被挂起的资源，防止误唤醒
             for tag in tags:
                 if tag not in self.sleeping_tags:
                     logger.warning("Tag %s is not in sleeping tags %s", tag,
@@ -282,6 +290,7 @@ class DistributedExecutorBase(ExecutorBase):
         if self.parallel_worker_tasks is None:
             return
 
+        # 发送一个空请求让driver通知各远程worker退出执行循环
         self._driver_execute_model(execute_model_req=None)
         parallel_worker_tasks = self.parallel_worker_tasks
         self.parallel_worker_tasks = None
@@ -306,6 +315,7 @@ class DistributedExecutorBase(ExecutorBase):
                        timeout: Optional[float] = None,
                        args: Tuple = (),
                        kwargs: Optional[Dict] = None) -> List[Any]:
+        # 分布式执行器直接透传到具体平台实现，由其负责广播/聚合
         return self._run_workers(method, *args, **(kwargs or {}))
 
     @abstractmethod
@@ -340,6 +350,7 @@ class DistributedExecutorBase(ExecutorBase):
             execute_model_req: ExecuteModelRequest) -> List[SamplerOutput]:
         if self.parallel_worker_tasks is None:
             # Start model execution loop running in the parallel workers
+            # 将长驻执行循环交由事件循环管理，后续step只需提交批次即可
             self.parallel_worker_tasks = asyncio.create_task(
                 self._start_worker_execution_loop())
 
@@ -350,6 +361,7 @@ class DistributedExecutorBase(ExecutorBase):
         if self.parallel_worker_tasks is None:
             return
 
+        # None 表示仅停止循环，不再期望返回值
         await self._driver_execute_model_async()
         parallel_worker_tasks = self.parallel_worker_tasks
         self.parallel_worker_tasks = None

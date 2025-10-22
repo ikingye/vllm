@@ -1,53 +1,72 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Sequence and its related classes."""
-import copy
-import enum
-from abc import ABC, abstractmethod
-from array import array
-from collections import defaultdict
-from collections.abc import Mapping
-from collections.abc import Sequence as GenericSequence
-from dataclasses import dataclass, field
-from functools import reduce
-from typing import TYPE_CHECKING, Any, Callable, Optional, Union
+"""序列及其相关类：管理生成序列的生命周期和状态
 
-import msgspec
-import torch
+该模块定义了vLLM中序列管理的核心数据结构，包括序列、序列组、
+序列状态等，是调度器和模型执行器之间的重要桥梁。
+"""
+import copy  # 深拷贝功能，用于序列状态管理
+import enum  # 枚举类型，用于定义序列状态
+from abc import ABC, abstractmethod  # 抽象基类，用于定义接口
+from array import array  # 数组类型，用于高效的token存储
+from collections import defaultdict  # 默认字典，用于统计和分组
+from collections.abc import Mapping  # 映射接口
+from collections.abc import Sequence as GenericSequence  # 序列接口
+from dataclasses import dataclass, field  # 数据类，用于创建简单数据结构
+from functools import reduce  # 函数式编程工具
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union  # 类型提示
 
-from vllm.inputs import SingletonInputs
-from vllm.lora.request import LoRARequest
-from vllm.multimodal import MultiModalKwargs, MultiModalPlaceholderDict
-from vllm.pooling_params import PoolingParams
-from vllm.sampling_params import RequestOutputKind, SamplingParams
+import msgspec  # 高性能序列化库
+import torch  # PyTorch深度学习框架
 
+# vLLM相关导入
+from vllm.inputs import SingletonInputs  # 单例输入类型
+from vllm.lora.request import LoRARequest  # LoRA适配器请求
+from vllm.multimodal import MultiModalKwargs, MultiModalPlaceholderDict  # 多模态相关
+from vllm.pooling_params import PoolingParams  # 池化参数
+from vllm.sampling_params import RequestOutputKind, SamplingParams  # 采样参数
+
+# 类型检查时的导入
 if TYPE_CHECKING:
     from vllm.v1.worker.kv_connector_model_runner_mixin import (
-        KVConnectorOutput)
+        KVConnectorOutput)  # KV连接器输出类型
 
-VLLM_TOKEN_ID_ARRAY_TYPE = "l"
-
-VLLM_INVALID_TOKEN_ID = -1
+# 常量定义
+VLLM_TOKEN_ID_ARRAY_TYPE = "l"  # vLLM使用的token ID数组类型
+VLLM_INVALID_TOKEN_ID = -1  # 无效token ID标识符
 
 
 def array_full(token_id: int, count: int):
-    """[`array`][] equivalent of [numpy.full][]."""
+    """创建填充指定token ID的数组：array模块的numpy.full等价函数
+
+    该函数创建一个包含指定数量相同token ID的数组，用于初始化
+    或填充序列数据。
+
+    参数:
+        token_id: 要填充的token ID
+        count: 数组长度（重复次数）
+
+    返回:
+        array: 包含指定token ID的数组
+    """
     return array(VLLM_TOKEN_ID_ARRAY_TYPE, [token_id]) * count
 
 
-# We use dataclass for now because it is used for
-# openai server output, and msgspec is not serializable.
-# TODO(sang): Fix it.
+# 使用dataclass是因为它用于OpenAI服务器输出，而msgspec不可序列化
+# TODO(sang): 修复这个问题
 @dataclass
 class Logprob:
-    """Infos for supporting OpenAI compatible logprobs and token ranks.
+    """对数概率信息：支持OpenAI兼容的logprobs和token排名
 
-    Attributes:
-        logprob: The logprob of chosen token
-        rank: The vocab rank of chosen token (>=1)
-        decoded_token: The decoded chosen token index
+    该类存储了token的对数概率和排名信息，用于支持OpenAI API
+    兼容的logprobs功能。
+
+    属性:
+        logprob: 选中token的对数概率
+        rank: 选中token在词汇表中的排名（>=1）
+        decoded_token: 解码后的选中token索引
     """
-    logprob: float
+    logprob: float  # 选中token的对数概率
     rank: Optional[int] = None
     decoded_token: Optional[str] = None
 
@@ -323,6 +342,7 @@ class SequenceData(msgspec.Struct,
                         token_id: int,
                         logprob: float,
                         token_embed: Optional[torch.Tensor] = None) -> None:
+        # 追加新token并更新累计logprob/embedding缓存，保持CPU侧的全量视图
         self._output_token_ids.append(token_id)
         self._new_appended_tokens.append(token_id)
         self._cached_all_token_ids.append(token_id)
@@ -378,6 +398,7 @@ class SequenceData(msgspec.Struct,
         assert self._num_computed_tokens <= self.get_len(), (
             self._num_computed_tokens, self.get_len())
         # If all tokens are computed, it means it is in decoding phase.
+        # 正向推理完成后，将阶段标记从PREFILL切换到DECODE，便于调度器判断状态
         if self.get_num_uncomputed_tokens() == 0:
             self._stage = SequenceStage.DECODE
 
@@ -417,6 +438,7 @@ class SequenceData(msgspec.Struct,
         return self.output_token_ids
 
     def get_delta_and_reset(self) -> SequenceDataDelta:
+        # 将新增token与最新状态封装成增量，供worker端同步；随后立即清空增量缓存
         delta = SequenceDataDelta(self._new_appended_tokens,
                                   self._cumulative_logprob,
                                   self.get_num_computed_tokens(), self.stage)
@@ -477,6 +499,7 @@ class Sequence:
         self.eos_token_id = eos_token_id
         self.lora_request = lora_request
 
+        # 将prompt/token初始化为SequenceData，统一管理KV缓存与增量状态
         self.data = SequenceData.from_seqs(
             self.prompt_token_ids,
             prompt_embeds=self.inputs["prompt_embeds"]
@@ -487,7 +510,7 @@ class Sequence:
         self.status = SequenceStatus.WAITING
         self.stop_reason: Union[int, str, None] = None
 
-        # These are used to keep track of delta outputs
+        # 跟踪增量返回的起始位置，避免重复发送历史token/文本
         self._last_output_token_ids_offset: int = 0
         self._last_output_text_offset: int = 0
 
@@ -588,6 +611,7 @@ class Sequence:
         # this in the future.
         num_tokens = self.num_hashed_tokens_of_block(logical_idx)
         hashed_tokens = self.data.get_prefix_token_ids(num_tokens)
+        # 哈希值结合LoRA id，用于前缀缓存与重用判断
         return hash((hashed_tokens, self.lora_int_id))
 
     def extra_hash(self) -> Optional[int]:
@@ -614,6 +638,7 @@ class Sequence:
                         token_id: int,
                         logprobs: dict[int, Logprob],
                         token_embed: Optional[torch.Tensor] = None) -> None:
+        # 追加新生成token及其概率，支撑后续流式增量返回
         assert token_id in logprobs
         self.output_logprobs.append(logprobs)
         self.data.append_token_id(token_id, logprobs[token_id].logprob,
@@ -680,10 +705,12 @@ class SequenceGroupState(msgspec.Struct,
 
     # for multi-step decoding
     num_steps: int = 1
+    # 当前已经执行到第几个调度步，用于多步解码时的跨次追踪
     current_step: int = 0
 
     @property
     def remaining_steps(self) -> int:
+        # 剩余步数为总步数减已完成的step数
         return self.num_steps - self.current_step
 
 
@@ -729,6 +756,7 @@ class SequenceGroup:
         self.seqs_dict = {seq.seq_id: seq for seq in seqs}
 
         self.sampling_params = sampling_params
+        # 请求级指标：用于调度器与引擎统计首token延迟、排队时间等
         self.metrics = RequestMetrics(arrival_time=arrival_time,
                                       last_token_time=arrival_time,
                                       first_scheduled_time=None,
@@ -812,6 +840,7 @@ class SequenceGroup:
 
         # The asserts below reflect the expectations of the current system.
         if is_prefill and enable_chunking:
+            # 预填+分块场景：每个lookahead槽位对应一次step
             assert num_lookahead_slots == num_scheduler_steps
             self.init_multi_step(num_steps=num_lookahead_slots)
         else:
@@ -847,6 +876,7 @@ class SequenceGroup:
         #   POV of the user, there is simply a long generation delay.
         if (self.metrics.first_token_time is None
                 and self.first_seq.get_output_len() == 1):
+            # 只在生成第一个token时记录TTFT
             self.metrics.first_token_time = time
 
     def maybe_set_first_scheduled_time(self, time: float) -> None:
@@ -854,6 +884,7 @@ class SequenceGroup:
         level timings."""
         if self.metrics.first_scheduled_time is None:
             self.metrics.first_scheduled_time = time
+            # 等待时间 = 第一次进入调度器的时刻 - 请求到达时间
             self.metrics.time_in_queue = time - self.metrics.arrival_time
 
     def set_finished_time(self, time: Optional[float]) -> None:
@@ -893,6 +924,7 @@ class SequenceGroup:
 
     def update_num_computed_tokens(self, num_new_computed_tokens: int):
         """Update number of tokens computed so far."""
+        # 每个未完成的分支同步前进步数，保证束搜索等场景各分支一致
         for seq in self.seqs:
             if not seq.is_finished():
                 seq.data.update_num_computed_tokens(num_new_computed_tokens)
@@ -948,6 +980,7 @@ class SequenceGroupMetadataDelta(
     After sending the first SequenceGroupMetadata, vLLM scheduler
     only sends delta to reduce the data payload size.
     """
+    # 仅发送变化的序列数据，显著降低跨进程通信负载
     seq_data_delta: dict[int, SequenceDataDelta]
     request_id: str
     block_tables: dict[int, list[int]]
@@ -1021,6 +1054,7 @@ class SequenceGroupMetadata(
     num_speculative_tokens: Optional[int] = None
 
     def __post_init__(self):
+        # 未显式指定chunk时，根据阶段自动推导处理token数
         if self.seq_data is not None and self.token_chunk_size is None:
             if self.is_prompt:
                 self.token_chunk_size = next(iter(
@@ -1048,6 +1082,7 @@ class SequenceGroupMetadata(
 
     def apply_delta(self,
                     sequence_group_metadata_delta: SequenceGroupMetadataDelta):
+        # 在worker端复用上一帧元数据，按需补齐本轮新增token/块表
         for id, delta in sequence_group_metadata_delta.seq_data_delta.items():
             self.seq_data[id].apply_delta(delta)
         assert self.request_id == sequence_group_metadata_delta.request_id
@@ -1162,7 +1197,7 @@ class IntermediateTensors:
     """For all pipeline stages except the last, we need to return the hidden
     states and residuals to be sent to the next stage. This data structure
     contains the hidden states and residuals for a request.
-    
+
     Each stage also needs to handle its own kv_connector_output.
     """
 

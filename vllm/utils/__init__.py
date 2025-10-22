@@ -1,51 +1,68 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from __future__ import annotations
+# vLLM工具模块：提供各种实用工具函数和辅助类
+# 该模块包含了vLLM系统中使用的各种工具函数，包括异步处理、并发控制、
+# 内存管理、网络通信、文件操作、类型检查等功能
 
-import asyncio
-import concurrent
-import contextlib
-import datetime
-import enum
-import gc
-import getpass
-import hashlib
-import importlib
-import importlib.metadata
-import importlib.util
-import inspect
-import ipaddress
-import json
-import multiprocessing
-import os
-import pickle
-import signal
-import socket
-import subprocess
-import sys
-import tempfile
-import textwrap
-import threading
-import time
-import traceback
-import types
-import uuid
-import warnings
-import weakref
+from __future__ import annotations  # 启用延迟注解评估，支持前向引用
+
+# 标准库导入：各种系统级和工具性模块
+import asyncio  # 异步IO操作和协程支持
+import concurrent  # 并发执行相关功能
+import contextlib  # 上下文管理器工具
+import datetime  # 日期时间处理
+import enum  # 枚举类型支持
+import gc  # 垃圾回收控制
+import getpass  # 获取用户密码输入
+import hashlib  # 哈希算法实现
+import importlib  # 动态模块导入
+import importlib.metadata  # 包元数据访问
+import importlib.util  # 模块导入工具
+import inspect  # 代码检查和内省
+import ipaddress  # IP地址处理
+import json  # JSON数据序列化
+import multiprocessing  # 多进程支持
+import os  # 操作系统接口
+import pickle  # 对象序列化
+import signal  # 信号处理
+import socket  # 网络套接字
+import subprocess  # 子进程管理
+import sys  # 系统相关参数和函数
+import tempfile  # 临时文件和目录
+import textwrap  # 文本包装和格式化
+import threading  # 多线程支持
+import time  # 时间相关操作
+import traceback  # 异常追踪
+import types  # 类型对象操作
+import uuid  # UUID生成
+import warnings  # 警告处理
+import weakref  # 弱引用支持
+
+# 命令行参数解析相关导入
 from argparse import (Action, ArgumentDefaultsHelpFormatter, ArgumentParser,
                       ArgumentTypeError, RawDescriptionHelpFormatter,
                       _ArgumentGroup)
-from asyncio import FIRST_COMPLETED, AbstractEventLoop, Task
-from collections import UserDict, defaultdict
+
+# 异步编程相关导入
+from asyncio import FIRST_COMPLETED, AbstractEventLoop, Task  # 异步任务和事件循环
+
+# 集合和数据结构相关导入
+from collections import UserDict, defaultdict  # 用户字典和默认字典
 from collections.abc import (AsyncGenerator, Awaitable, Collection, Generator,
                              Hashable, Iterable, Iterator, KeysView, Mapping,
-                             Sequence)
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures.process import ProcessPoolExecutor
-from dataclasses import dataclass, field
-from functools import cache, lru_cache, partial, wraps
-from types import MappingProxyType
+                             Sequence)  # 抽象基类
+
+# 并发执行相关导入
+from concurrent.futures import ThreadPoolExecutor  # 线程池执行器
+from concurrent.futures.process import ProcessPoolExecutor  # 进程池执行器
+
+# 数据类和函数工具导入
+from dataclasses import dataclass, field  # 数据类装饰器和字段
+from functools import cache, lru_cache, partial, wraps  # 函数工具（缓存、偏函数、装饰器）
+from types import MappingProxyType  # 映射代理类型
+
+# 类型提示相关导入
 from typing import (TYPE_CHECKING, Any, Callable, Generic, Literal, NamedTuple,
                     Optional, TextIO, TypeVar, Union, cast, overload)
 from urllib.parse import urlparse
@@ -515,8 +532,8 @@ def random_uuid() -> str:
 class AsyncMicrobatchTokenizer:
     """Asynchronous tokenizer with micro-batching.
 
-    Pulls pending encode/decode requests from a queue and batches them 
-    up to reduce overhead. A single-thread ThreadPoolExecutor is used 
+    Pulls pending encode/decode requests from a queue and batches them
+    up to reduce overhead. A single-thread ThreadPoolExecutor is used
     so the event loop stays responsive.
     """
 
@@ -663,18 +680,18 @@ class AsyncMicrobatchTokenizer:
     def _queue_key(self, op: str, kwargs: dict) -> tuple:
         """
         Return a normalized key describing operation + kwargs.
-        
+
         - `add_special_tokens`: {True/False}
         - `truncation`: {True/False}
-          - If `truncation` is False (`max_length` is None), 
+          - If `truncation` is False (`max_length` is None),
             returns a key for a can_batch queue.
           - If `truncation` is True and `max_length` is None or equals
             `tokenizer.model_max_length`, returns a key for a can_batch queue.
           - Otherwise, returns a key for a cannot_batch queue.
-        
+
         Examples:
           - Decode: ("decode",)
-          - Encode typical: 
+          - Encode typical:
             ("encode", add_special_tokens, bool_truncation, max_length_label)
           - Fallback: ("encode", "other")
         """

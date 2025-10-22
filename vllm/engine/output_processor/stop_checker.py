@@ -113,6 +113,7 @@ class StopChecker:
         for stop_str in stop:
             stop_string_len = len(stop_str)
             # Avoid searching already-searched text.
+            # 只在新追加区域及其前缀范围内查找，避免重复扫描长文本
             stop_index = output_text.find(stop_str,
                                           1 - new_char_count - stop_string_len)
             if stop_index == -1:
@@ -120,6 +121,7 @@ class StopChecker:
 
             if include_in_output:
                 # Truncate to end of stop string.
+                # include_in_output=True 表示用户希望保留终止词本身
                 stop_index += stop_string_len
                 if stop_index >= len(output_text):
                     # No truncation required.

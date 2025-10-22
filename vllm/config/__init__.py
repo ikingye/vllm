@@ -1,52 +1,60 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-# ruff: noqa: F401
-import ast
-import copy
-import enum
-import hashlib
-import inspect
-import json
-import textwrap
-import uuid
-import warnings
-from collections.abc import Mapping
-from contextlib import contextmanager
-from dataclasses import MISSING, Field, field, fields, is_dataclass, replace
-from functools import cached_property, lru_cache
-from importlib.util import find_spec
+# 配置模块：vLLM的核心配置管理和验证系统
+# 该模块定义了vLLM的所有配置类，包括模型配置、缓存配置、并行配置等，
+# 提供了统一的配置管理、验证和序列化功能
+
+# ruff: noqa: F401  # 禁用未使用导入检查
+
+# 标准库导入
+import ast  # 抽象语法树解析
+import copy  # 深拷贝和浅拷贝操作
+import enum  # 枚举类型支持
+import hashlib  # 哈希算法实现
+import inspect  # 代码检查和内省
+import json  # JSON数据序列化
+import textwrap  # 文本包装和格式化
+import uuid  # UUID生成
+import warnings  # 警告处理
+from collections.abc import Mapping  # 映射接口
+from contextlib import contextmanager  # 上下文管理器
+from dataclasses import MISSING, Field, field, fields, is_dataclass, replace  # 数据类支持
+from functools import cached_property, lru_cache  # 函数工具（缓存属性、LRU缓存）
+from importlib.util import find_spec  # 模块查找
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Literal, Optional,
-                    Protocol, TypeVar, Union, cast, get_args)
+                    Protocol, TypeVar, Union, cast, get_args)  # 类型提示
 
-import regex as re
-import torch
+# 第三方库导入
+import regex as re  # 正则表达式库
+import torch  # PyTorch深度学习框架
 from pydantic import (ConfigDict, SkipValidation, field_validator,
-                      model_validator)
-from pydantic.dataclasses import dataclass
-from safetensors.torch import _TYPES as _SAFETENSORS_TO_TORCH_DTYPE
-from typing_extensions import Self, assert_never, runtime_checkable
+                      model_validator)  # 数据验证和设置管理
+from pydantic.dataclasses import dataclass  # Pydantic数据类
+from safetensors.torch import _TYPES as _SAFETENSORS_TO_TORCH_DTYPE  # SafeTensors类型映射
+from typing_extensions import Self, assert_never, runtime_checkable  # 类型扩展
 
-import vllm.envs as envs
-from vllm import version
+# vLLM相关导入
+import vllm.envs as envs  # 环境变量配置
+from vllm import version  # 版本信息
 from vllm.config.cache import (BlockSize, CacheConfig, CacheDType,
-                               PrefixCachingHashAlgo)
+                               PrefixCachingHashAlgo)  # 缓存配置
 from vllm.config.compilation import (CompilationConfig, CompilationLevel,
-                                     PassConfig)
-from vllm.config.parallel import DistributedExecutorBackend, ParallelConfig
-from vllm.config.utils import ConfigType, config
-from vllm.logger import init_logger
-from vllm.model_executor.layers.quantization import QuantizationMethods
-from vllm.platforms import current_platform
+                                     PassConfig)  # 编译配置
+from vllm.config.parallel import DistributedExecutorBackend, ParallelConfig  # 并行配置
+from vllm.config.utils import ConfigType, config  # 配置工具
+from vllm.logger import init_logger  # 日志初始化
+from vllm.model_executor.layers.quantization import QuantizationMethods  # 量化方法
+from vllm.platforms import current_platform  # 当前平台信息
 from vllm.transformers_utils.config import (
     ConfigFormat, get_config, get_hf_image_processor_config,
     get_hf_text_config, get_pooling_config,
     get_sentence_transformer_tokenizer_config, is_encoder_decoder,
     is_interleaved, maybe_override_with_speculators_target_model,
     try_get_generation_config, try_get_safetensors_metadata,
-    try_get_tokenizer_config, uses_mrope)
-from vllm.transformers_utils.s3_utils import S3Model
-from vllm.transformers_utils.utils import is_s3, maybe_model_redirect
+    try_get_tokenizer_config, uses_mrope)  # Transformers配置工具
+from vllm.transformers_utils.s3_utils import S3Model  # S3模型支持
+from vllm.transformers_utils.utils import is_s3, maybe_model_redirect  # 模型重定向工具
 # yapf conflicts with isort for this block
 # yapf: disable
 from vllm.utils import (DEFAULT_MAX_NUM_BATCHED_TOKENS,
@@ -2864,24 +2872,24 @@ class PoolerConfig:
     ## for embeddings models
     normalize: Optional[bool] = None
     """
-    Whether to normalize the embeddings outputs. 
+    Whether to normalize the embeddings outputs.
     """
     dimensions: Optional[int] = None
     """
-    Reduce the dimensions of embeddings if model 
+    Reduce the dimensions of embeddings if model
     support matryoshka representation.
     """
 
     ## for classification models
     activation: Optional[bool] = None
     """
-    Whether to apply activation function to the classification outputs. 
+    Whether to apply activation function to the classification outputs.
     """
 
     ## for reward models
     softmax: Optional[bool] = None
     """
-    Whether to apply softmax to the reward outputs. 
+    Whether to apply softmax to the reward outputs.
     """
     step_tag_id: Optional[int] = None
     """

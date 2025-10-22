@@ -1,50 +1,72 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
-from contextlib import contextmanager
-from dataclasses import dataclass
-from functools import cache
-from typing import Generator, Optional, Union
+# 注意力后端选择器：根据硬件和配置自动选择最优的注意力计算后端
+# 该模块负责在运行时根据硬件能力、模型配置等因素选择最适合的注意力后端，
+# 包括FlashAttention、xFormers、Triton等不同的实现
 
-import torch
+import os  # 操作系统接口，用于读取环境变量
+from contextlib import contextmanager  # 上下文管理器，用于资源管理
+from dataclasses import dataclass  # 数据类装饰器，用于创建简单的数据结构
+from functools import cache  # 缓存装饰器，用于函数结果缓存
+from typing import Generator, Optional, Union  # 类型提示
 
-import vllm.envs as envs
-from vllm.attention.backends.abstract import AttentionBackend
-from vllm.logger import init_logger
-from vllm.platforms import _Backend, current_platform
-from vllm.utils import STR_BACKEND_ENV_VAR, resolve_obj_by_qualname
+import torch  # PyTorch深度学习框架
 
+import vllm.envs as envs  # vLLM环境配置
+from vllm.attention.backends.abstract import AttentionBackend  # 注意力后端抽象基类
+from vllm.logger import init_logger  # 日志初始化
+from vllm.platforms import _Backend, current_platform  # 平台和后端相关
+from vllm.utils import STR_BACKEND_ENV_VAR, resolve_obj_by_qualname  # 工具函数
+
+# 初始化日志记录器
 logger = init_logger(__name__)
 
 
 def backend_name_to_enum(backend_name: str) -> Optional[_Backend]:
-    """
-    Convert a string backend name to a _Backend enum value.
+    """将字符串后端名称转换为_Backend枚举值
 
-    Returns:
-    * _Backend: enum value if backend_name is a valid in-tree type
-    * None: otherwise it's an invalid in-tree type or an out-of-tree platform is
-            loaded.
+    该函数用于将用户指定的后端名称字符串转换为对应的枚举值，
+    支持验证后端名称的有效性。
+
+    参数:
+        backend_name: 后端名称字符串，如"flash_attn"、"xformers"等
+
+    返回:
+        Optional[_Backend]:
+            - _Backend枚举值：如果backend_name是有效的内置类型
+            - None：如果是无效的内置类型或加载了外部平台
+
+    异常:
+        AssertionError: 当backend_name为None时抛出
     """
-    assert backend_name is not None
+    assert backend_name is not None  # 确保后端名称不为空
     return _Backend[backend_name] if backend_name in _Backend.__members__ else \
-          None
+          None  # 如果后端名称在枚举成员中则返回对应枚举值，否则返回None
 
 
 def get_env_variable_attn_backend() -> Optional[_Backend]:
-    '''
-    Get the backend override specified by the vLLM attention
-    backend environment variable, if one is specified.
+    """获取环境变量指定的注意力后端覆盖设置
 
-    Returns:
+    该函数检查vLLM注意力后端环境变量，如果用户通过环境变量
+    指定了特定的后端，则返回对应的后端枚举值。
 
-    * _Backend enum value if an override is specified
-    * None otherwise
-    '''
-    backend_name = os.environ.get(STR_BACKEND_ENV_VAR)
+    环境变量:
+        VLLM_ATTENTION_BACKEND: 用户指定的注意力后端名称
+
+    返回:
+        Optional[_Backend]:
+            - _Backend枚举值：如果指定了有效的后端覆盖
+            - None：如果没有指定覆盖或指定了无效的后端
+
+    示例:
+        ```bash
+        export VLLM_ATTENTION_BACKEND=flash_attn
+        ```
+    """
+    backend_name = os.environ.get(STR_BACKEND_ENV_VAR)  # 从环境变量获取后端名称
     return (None
-            if backend_name is None else backend_name_to_enum(backend_name))
+            if backend_name is None else backend_name_to_enum(backend_name))  # 转换并返回后端枚举值
 
 
 # Global state allows a particular choice of backend
@@ -199,6 +221,7 @@ def _cached_get_attn_backend(
                     f"Valid backends are: {list(_Backend.__members__.keys())}")
 
     # get device-specific attn_backend
+    # 平台层根据强制配置/环境变量/硬件特性三层规则返回最终后端实现
     attention_cls = current_platform.get_attn_backend_cls(
         selected_backend, head_size, dtype, kv_cache_dtype, block_size, use_v1,
         use_mla)

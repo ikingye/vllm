@@ -84,6 +84,7 @@ class RayDistributedExecutor(DistributedExecutorBase):
         # be executed in a remote Ray worker. Currently this requires
         # USE_RAY_COMPILED_DAG=True.
         self.use_ray_spmd_worker = envs.VLLM_USE_RAY_SPMD_WORKER
+        # 两个开关强相关：SPMD 模式依赖 DAG，DAG 也只有在 SPMD 下才完整发挥作用
         if self.use_ray_compiled_dag:
             assert self.use_ray_spmd_worker, (
                 "VLLM_USE_RAY_COMPILED_DAG=1 requires "

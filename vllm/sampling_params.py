@@ -1,48 +1,78 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Sampling parameters for text generation."""
-import copy
-from dataclasses import dataclass
-from enum import Enum, IntEnum
-from functools import cached_property
-from typing import Annotated, Any, Optional, Union
+"""文本生成的采样参数模块
 
-import msgspec
-from pydantic import BaseModel
+该模块定义了vLLM中用于控制文本生成过程的所有采样参数，包括温度、top-p、
+top-k、重复惩罚、停止条件等。支持OpenAI风格的参数以及vLLM特有的功能如
+beam search和guided decoding。
 
-from vllm.logger import init_logger
-from vllm.logits_process import LogitsProcessor
-from vllm.transformers_utils.tokenizer import AnyTokenizer
+中文概览:
+    文本生成的采样参数集合，覆盖温度、top-p、top-k、最小概率、
+    重复/存在惩罚、停止条件、返回对数概率等常见开关，并兼顾
+    OpenAI 风格参数与 vLLM 额外支持（如 beam search、guided decoding）。
+"""
+import copy  # 深拷贝和浅拷贝操作
+from dataclasses import dataclass  # 数据类装饰器
+from enum import Enum, IntEnum  # 枚举类型支持
+from functools import cached_property  # 缓存属性装饰器
+from typing import Annotated, Any, Optional, Union  # 类型提示
 
+import msgspec  # 高性能序列化库
+from pydantic import BaseModel  # 数据验证和设置管理
+
+# vLLM相关导入
+from vllm.logger import init_logger  # 日志初始化
+from vllm.logits_process import LogitsProcessor  # logits处理器
+from vllm.transformers_utils.tokenizer import AnyTokenizer  # 分词器类型
+
+# 初始化日志记录器
 logger = init_logger(__name__)
 
-_SAMPLING_EPS = 1e-5
-_MAX_TEMP = 1e-2
+# 采样相关的数值常量
+_SAMPLING_EPS = 1e-5  # 采样精度阈值，用于数值稳定性
+_MAX_TEMP = 1e-2  # 最大温度值，用于温度参数的边界检查
 
 
 class SamplingType(IntEnum):
-    GREEDY = 0
-    RANDOM = 1
-    RANDOM_SEED = 2
+    """采样类型枚举：定义不同的采样策略
+
+    该枚举定义了vLLM支持的三种基本采样类型，用于控制文本生成的随机性。
+    """
+    GREEDY = 0  # 贪婪采样：总是选择概率最高的token
+    RANDOM = 1  # 随机采样：根据概率分布随机选择token
+    RANDOM_SEED = 2  # 带种子的随机采样：可重现的随机采样
 
 
-# maybe make msgspec?
+# 考虑使用msgspec进行序列化优化
 @dataclass
 class GuidedDecodingParams:
-    """One of these fields will be used to build a logit processor."""
-    json: Optional[Union[str, dict]] = None
-    regex: Optional[str] = None
-    choice: Optional[list[str]] = None
-    grammar: Optional[str] = None
-    json_object: Optional[bool] = None
-    """These are other options that can be set"""
-    backend: Optional[str] = None
-    backend_was_auto: bool = False
-    disable_fallback: bool = False
-    disable_any_whitespace: bool = False
-    disable_additional_properties: bool = False
-    whitespace_pattern: Optional[str] = None
-    structural_tag: Optional[str] = None
+    """引导解码参数：用于构建"受约束生成"所需的logits处理器配置
+
+    该类定义了各种引导解码的参数，支持JSON、正则表达式、选择列表、
+    语法等多种约束方式。这些参数用于构造相应的LogitsProcessor来
+    控制生成过程，确保输出符合特定格式或约束。
+
+    说明:
+        - `json`/`regex`/`choice`/`grammar`/`json_object` 在同一次请求中互斥，
+          仅能选择其中一种约束来源；底层会据此构造对应的 LogitsProcessor。
+        - 其余字段如 `backend`、`whitespace_pattern`、`structural_tag` 用于微调
+          具体实现的行为（不同后端或模型可能存在差异）。
+    """
+    # 约束类型参数：这些参数互斥，只能选择其中一种
+    json: Optional[Union[str, dict]] = None  # JSON模式约束
+    regex: Optional[str] = None  # 正则表达式约束
+    choice: Optional[list[str]] = None  # 选择列表约束
+    grammar: Optional[str] = None  # 语法约束
+    json_object: Optional[bool] = None  # JSON对象约束
+
+    # 其他可配置选项
+    backend: Optional[str] = None  # 后端选择
+    backend_was_auto: bool = False  # 后端是否自动选择
+    disable_fallback: bool = False  # 是否禁用回退机制
+    disable_any_whitespace: bool = False  # 是否禁用任意空白字符
+    disable_additional_properties: bool = False  # 是否禁用额外属性
+    whitespace_pattern: Optional[str] = None  # 空白字符模式
+    structural_tag: Optional[str] = None  # 结构标签
 
     @staticmethod
     def from_optional(
@@ -55,33 +85,69 @@ class GuidedDecodingParams:
         whitespace_pattern: Optional[str] = None,
         structural_tag: Optional[str] = None,
     ) -> Optional["GuidedDecodingParams"]:
+        """从可选参数创建GuidedDecodingParams实例的静态方法
+
+        该方法提供了一个便捷的方式来创建引导解码参数，支持从Pydantic模型
+        中提取JSON模式，并自动处理参数验证。
+
+        参数:
+            json: JSON模式约束，可以是字典、Pydantic模型或字符串
+            regex: 正则表达式约束
+            choice: 选择列表约束
+            grammar: 语法约束
+            json_object: JSON对象约束
+            backend: 后端选择
+            whitespace_pattern: 空白字符模式
+            structural_tag: 结构标签
+
+        返回:
+            Optional[GuidedDecodingParams]: 如果所有约束参数都为None则返回None，
+                否则返回配置好的GuidedDecodingParams实例
+        """
+        # 检查是否所有约束参数都为None
         if all(arg is None for arg in (json, regex, choice, grammar,
                                        json_object, structural_tag)):
-            return None
-        # Extract json schemas from pydantic models
+            return None  # 如果没有指定任何约束，返回None
+
+        # 从Pydantic模型中提取JSON模式
         if isinstance(json, (BaseModel, type(BaseModel))):
-            json = json.model_json_schema()
+            json = json.model_json_schema()  # 将Pydantic模型转换为JSON模式
+
+        # 创建并返回GuidedDecodingParams实例
         return GuidedDecodingParams(
-            json=json,
-            regex=regex,
-            choice=choice,
-            grammar=grammar,
-            json_object=json_object,
-            backend=backend,
-            whitespace_pattern=whitespace_pattern,
-            structural_tag=structural_tag,
+            json=json,  # JSON模式约束
+            regex=regex,  # 正则表达式约束
+            choice=choice,  # 选择列表约束
+            grammar=grammar,  # 语法约束
+            json_object=json_object,  # JSON对象约束
+            backend=backend,  # 后端选择
+            whitespace_pattern=whitespace_pattern,  # 空白字符模式
+            structural_tag=structural_tag,  # 结构标签
         )
 
     def __post_init__(self):
-        """Validate that some fields are mutually exclusive."""
+        """数据类初始化后的验证方法
+
+        验证约束类型参数之间的互斥性，确保在同一次请求中只能使用
+        一种约束类型（json、regex、choice、grammar、json_object）。
+
+        异常:
+            ValueError: 当指定了多种约束类型时抛出
+        """
+        # 计算已指定的约束类型数量
         guide_count = sum([
-            self.json is not None, self.regex is not None, self.choice
-            is not None, self.grammar is not None, self.json_object is not None
+            self.json is not None,  # JSON约束
+            self.regex is not None,  # 正则表达式约束
+            self.choice is not None,  # 选择列表约束
+            self.grammar is not None,  # 语法约束
+            self.json_object is not None  # JSON对象约束
         ])
+
+        # 如果指定了多种约束类型，抛出异常
         if guide_count > 1:
             raise ValueError(
                 "You can only use one kind of guided decoding but multiple are "
-                f"specified: {self.__dict__}")
+                f"specified: {self.__dict__}")  # 显示所有指定的参数
 
 
 class RequestOutputKind(Enum):
@@ -100,9 +166,16 @@ class SamplingParams(
         dict=True):  # type: ignore[call-arg]
     """Sampling parameters for text generation.
 
-    Overall, we follow the sampling parameters from the OpenAI text completion
-    API (https://platform.openai.com/docs/api-reference/completions/create).
-    In addition, we support beam search, which is not supported by OpenAI.
+    中文概览与设计:
+        - 与 OpenAI Completions API 的采样参数基本对齐，同时扩展了 beam search 等能力；
+        - 字段默认值尽量与主流约定保持一致，未显式指定时使用安全、稳定的默认；
+        - 在 `__post_init__` 中完成一系列参数规范化与相互约束校验（例如 `best_of` 与 `n`、
+          `temperature` 的下限、`stop` 的正规化、`min_tokens` 与 `max_tokens` 的关系等），
+          这样可以尽早在引擎入口处暴露配置问题，避免运行期隐性错误；
+        - 通过 `update_from_generation_config()` 与 `update_from_tokenizer()` 将模型/分词器侧的
+          约束（如额外的 EOS、bad words）注入到采样流程，使推理逻辑在多模型间保持一致性；
+        - `clone()` 会深拷贝结构体但尽量避免复制沉重的 `LogitsProcessor` 实例，以兼顾正确性
+          与性能。
     """
 
     n: int = 1

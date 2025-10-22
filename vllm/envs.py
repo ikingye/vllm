@@ -1,53 +1,81 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import hashlib
-import os
-import sys
-import tempfile
-from typing import TYPE_CHECKING, Any, Callable, Optional
+# 环境变量配置模块：定义vLLM的所有环境变量和配置选项
+# 该模块集中管理vLLM的所有环境变量，包括运行时配置、性能调优、日志设置等
+# 通过环境变量可以灵活配置vLLM的行为，无需修改代码
 
+import hashlib  # 哈希算法，用于生成配置哈希值
+import os  # 操作系统接口，用于环境变量和路径操作
+import sys  # 系统相关参数和函数
+import tempfile  # 临时文件和目录操作
+from typing import TYPE_CHECKING, Any, Callable, Optional  # 类型提示
+
+# 类型检查时的环境变量定义：仅在静态类型检查时使用，避免运行时开销
 if TYPE_CHECKING:
-    VLLM_HOST_IP: str = ""
-    VLLM_PORT: Optional[int] = None
-    VLLM_RPC_BASE_PATH: str = tempfile.gettempdir()
-    VLLM_USE_MODELSCOPE: bool = False
-    VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
-    VLLM_NCCL_SO_PATH: Optional[str] = None
-    LD_LIBRARY_PATH: Optional[str] = None
-    VLLM_USE_TRITON_FLASH_ATTN: bool = True
-    VLLM_V1_USE_PREFILL_DECODE_ATTENTION: bool = False
-    VLLM_USE_AITER_UNIFIED_ATTENTION: bool = False
-    VLLM_FLASH_ATTN_VERSION: Optional[int] = None
-    LOCAL_RANK: int = 0
-    CUDA_VISIBLE_DEVICES: Optional[str] = None
-    VLLM_ENGINE_ITERATION_TIMEOUT_S: int = 60
-    VLLM_API_KEY: Optional[str] = None
-    S3_ACCESS_KEY_ID: Optional[str] = None
-    S3_SECRET_ACCESS_KEY: Optional[str] = None
-    S3_ENDPOINT_URL: Optional[str] = None
-    VLLM_MODEL_REDIRECT_PATH: Optional[str] = None
-    VLLM_CACHE_ROOT: str = os.path.expanduser("~/.cache/vllm")
-    VLLM_CONFIG_ROOT: str = os.path.expanduser("~/.config/vllm")
-    VLLM_USAGE_STATS_SERVER: str = "https://stats.vllm.ai"
-    VLLM_NO_USAGE_STATS: bool = False
-    VLLM_DO_NOT_TRACK: bool = False
-    VLLM_USAGE_SOURCE: str = ""
-    VLLM_CONFIGURE_LOGGING: int = 1
-    VLLM_LOGGING_LEVEL: str = "INFO"
-    VLLM_LOGGING_PREFIX: str = ""
-    VLLM_LOGGING_CONFIG_PATH: Optional[str] = None
-    VLLM_LOGITS_PROCESSOR_THREADS: Optional[int] = None
-    VLLM_TRACE_FUNCTION: int = 0
-    VLLM_ATTENTION_BACKEND: Optional[str] = None
-    VLLM_USE_FLASHINFER_SAMPLER: Optional[bool] = None
-    VLLM_FLASHINFER_FORCE_TENSOR_CORES: bool = False
-    VLLM_PP_LAYER_PARTITION: Optional[str] = None
-    VLLM_CPU_KVCACHE_SPACE: Optional[int] = 0
-    VLLM_CPU_OMP_THREADS_BIND: str = ""
-    VLLM_CPU_NUM_OF_RESERVED_CPU: Optional[int] = None
-    VLLM_CPU_MOE_PREPACK: bool = True
-    VLLM_CPU_SGL_KERNEL: bool = False
+    # 网络和服务器配置
+    VLLM_HOST_IP: str = ""  # vLLM服务器的主机IP地址
+    VLLM_PORT: Optional[int] = None  # vLLM服务器的端口号
+    VLLM_RPC_BASE_PATH: str = tempfile.gettempdir()  # RPC通信的基础路径，默认为临时目录
+
+    # 模型和平台配置
+    VLLM_USE_MODELSCOPE: bool = False  # 是否使用ModelScope平台
+    VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60  # 环形缓冲区警告间隔（秒）
+    VLLM_NCCL_SO_PATH: Optional[str] = None  # NCCL共享库路径
+    LD_LIBRARY_PATH: Optional[str] = None  # 动态链接库搜索路径
+
+    # 注意力机制配置
+    VLLM_USE_TRITON_FLASH_ATTN: bool = True  # 是否使用Triton FlashAttention
+    VLLM_V1_USE_PREFILL_DECODE_ATTENTION: bool = False  # v1版本是否使用预填充解码注意力
+    VLLM_USE_AITER_UNIFIED_ATTENTION: bool = False  # 是否使用Aiter统一注意力
+    VLLM_FLASH_ATTN_VERSION: Optional[int] = None  # FlashAttention版本号
+
+    # 分布式和GPU配置
+    LOCAL_RANK: int = 0  # 本地进程排名
+    CUDA_VISIBLE_DEVICES: Optional[str] = None  # 可见的CUDA设备列表
+    VLLM_ENGINE_ITERATION_TIMEOUT_S: int = 60  # 引擎迭代超时时间（秒）
+
+    # API和安全配置
+    VLLM_API_KEY: Optional[str] = None  # API密钥
+
+    # S3存储配置
+    S3_ACCESS_KEY_ID: Optional[str] = None  # S3访问密钥ID
+    S3_SECRET_ACCESS_KEY: Optional[str] = None  # S3秘密访问密钥
+    S3_ENDPOINT_URL: Optional[str] = None  # S3端点URL
+
+    # 模型和缓存配置
+    VLLM_MODEL_REDIRECT_PATH: Optional[str] = None  # 模型重定向路径
+    VLLM_CACHE_ROOT: str = os.path.expanduser("~/.cache/vllm")  # 缓存根目录
+    VLLM_CONFIG_ROOT: str = os.path.expanduser("~/.config/vllm")  # 配置根目录
+
+    # 使用统计和追踪配置
+    VLLM_USAGE_STATS_SERVER: str = "https://stats.vllm.ai"  # 使用统计服务器地址
+    VLLM_NO_USAGE_STATS: bool = False  # 是否禁用使用统计
+    VLLM_DO_NOT_TRACK: bool = False  # 是否禁用追踪
+    VLLM_USAGE_SOURCE: str = ""  # 使用来源标识
+
+    # 日志配置
+    VLLM_CONFIGURE_LOGGING: int = 1  # 是否配置日志系统
+    VLLM_LOGGING_LEVEL: str = "INFO"  # 日志级别
+    VLLM_LOGGING_PREFIX: str = ""  # 日志前缀
+    VLLM_LOGGING_CONFIG_PATH: Optional[str] = None  # 日志配置文件路径
+
+    # 性能优化配置
+    VLLM_LOGITS_PROCESSOR_THREADS: Optional[int] = None  # logits处理器线程数
+    VLLM_TRACE_FUNCTION: int = 0  # 是否启用函数追踪
+    VLLM_ATTENTION_BACKEND: Optional[str] = None  # 注意力后端选择
+    VLLM_USE_FLASHINFER_SAMPLER: Optional[bool] = None  # 是否使用FlashInfer采样器
+    VLLM_FLASHINFER_FORCE_TENSOR_CORES: bool = False  # 是否强制使用Tensor Core
+
+    # 流水线并行配置
+    VLLM_PP_LAYER_PARTITION: Optional[str] = None  # 流水线并行层分区策略
+
+    # CPU相关配置
+    VLLM_CPU_KVCACHE_SPACE: Optional[int] = 0  # CPU KV缓存空间大小
+    VLLM_CPU_OMP_THREADS_BIND: str = ""  # CPU OpenMP线程绑定策略
+    VLLM_CPU_NUM_OF_RESERVED_CPU: Optional[int] = None  # 保留的CPU核心数
+    VLLM_CPU_MOE_PREPACK: bool = True  # 是否预打包MoE模型
+    VLLM_CPU_SGL_KERNEL: bool = False  # 是否使用SGL内核
     VLLM_XLA_CACHE_PATH: str = os.path.join(VLLM_CACHE_ROOT, "xla_cache")
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     VLLM_FUSED_MOE_CHUNK_SIZE: int = 64 * 1024

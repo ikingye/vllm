@@ -246,6 +246,7 @@ class Sampler(nn.Module):
 
         # Prepare sampling tensors with pinned memory to avoid blocking.
         if not sampling_metadata.reuse_sampling_tensors:
+            # 首轮采样需重新构建临时张量（含pinned memory缓冲）
             self._init_sampling_tensors(logits, sampling_metadata)
         elif self._do_penalties:
             # In this case, the sampling tensors logic depends on
@@ -284,6 +285,7 @@ class Sampler(nn.Module):
 
         # We use float32 for probabilities and log probabilities.
         # Compute the probabilities.
+        # Softmax得到概率分布，后续用于采样/温度控制
         probs = torch.softmax(logits, dim=-1, dtype=torch.float)
         # Compute the log probabilities.
         logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float)
@@ -528,6 +530,7 @@ def _multinomial(
         probs = probs.repeat_interleave(num_samples, dim=0)
     q = torch.empty_like(probs)
     if seq_groups is None:
+        # 无固定随机种子时直接在GPU上生成独立指数噪声
         q.exponential_()
     else:
         sample_idx = 0
@@ -538,6 +541,7 @@ def _multinomial(
             q[sample_idx:sample_idx +
               stride].exponential_(generator=seq_group.generator)
             sample_idx += stride
+    # 使用Gumbel-Max技巧：给每个概率乘以独立指数噪声，再取argmax即可等价于采样
     return probs.div_(q).argmax(dim=1).view(-1, num_samples)
 
 
@@ -633,6 +637,7 @@ def _sample_with_torch(
     for i, seq_group in enumerate(sampling_metadata.seq_groups):
         sampling_params = seq_group.sampling_params
         sampling_type = sampling_params.sampling_type
+        # 将同类采样策略的序列group聚合，便于一次性处理greedy/top-k逻辑
         categorized_seq_group_ids[sampling_type].append(i)
 
     sample_results_dict: SampleResultsDictType = {}
@@ -659,6 +664,7 @@ def _sample_with_torch(
 
         seq_group_id = categorized_seq_group_ids[sampling_type]
         seq_groups = [sampling_metadata.seq_groups[i] for i in seq_group_id]
+        # 记录参与该采样类型的序列组及其索引，供之后的Python化阶段恢复结构化输出
         sample_metadata[sampling_type] = (seq_group_id, seq_groups)
         long_sample_indices = sample_indices.long()
         if sampling_type == SamplingType.GREEDY:
@@ -707,6 +713,7 @@ def _sample_with_torch(
 
     # Encapsulate arguments for computing Pythonized sampler
     # results, whether deferred or otherwise.
+    # 记录所有GPU采样中间产物，方便单步立即转换或多步解码延迟转换
     maybe_deferred_args = SampleResultArgsType(
         sampling_metadata=sampling_metadata,
         sample_metadata=sample_metadata,
@@ -718,6 +725,7 @@ def _sample_with_torch(
         # GPU<->CPU sync happens here.
         # This also converts the sampler output to a Python object.
         # Return Pythonized sampler result & sampled token ids
+        # 单步模式：立刻将GPU结果搬回CPU并整理成(next_token_ids, parent_ids)
         return get_pythonized_sample_results(
             maybe_deferred_args), sampled_token_ids_tensor
     else:
@@ -749,6 +757,7 @@ def _sample(
             If sampling is skipped, it returns ([], [])
         sampled_token_ids_tensor: A tensor of sampled token ids.
     """
+    # 默认使用纯PyTorch实现的采样路径；当启用FlashInfer时会在上层切换实现
     return _sample_with_torch(
         probs,
         logprobs,
@@ -849,6 +858,7 @@ def get_logprobs(
             next_token_ids.extend(token_ids)
 
             if sampling_params.logprobs is not None:
+                # 记录最大top-k需求，避免重复遍历logits
                 largest_num_logprobs = max(largest_num_logprobs,
                                            sampling_params.logprobs)
 

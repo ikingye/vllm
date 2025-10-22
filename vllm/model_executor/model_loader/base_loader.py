@@ -41,11 +41,13 @@ class BaseModelLoader(ABC):
         target_device = torch.device(load_device)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
+                # 先初始化模型骨架（未加载权重），后续将按需灌入参数
                 model = initialize_model(vllm_config=vllm_config,
                                          model_config=model_config)
 
             logger.debug("Loading weights on %s ...", load_device)
             # Quantization does not happen in `load_weights` but after it
             self.load_weights(model, model_config)
+            # 权重加载完成后统一做量化/转 dtype 等后处理，并迁移到目标设备
             process_weights_after_loading(model, model_config, target_device)
         return model.eval()

@@ -1,105 +1,146 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import time
-from collections.abc import MutableSequence
-from collections.abc import Sequence as GenericSequence
-from dataclasses import dataclass
-from typing import Any, Generic, Optional, Union
+# 输出数据结构模块：定义vLLM的各种输出格式和数据结构
+# 该模块包含了文本生成、嵌入、分类等任务的所有输出类型定义，
+# 是vLLM与外部系统交互的重要接口
 
-import torch
-from typing_extensions import TypeVar
+import time  # 时间相关操作，用于性能统计和延迟测量
+from collections.abc import MutableSequence  # 可变序列接口
+from collections.abc import Sequence as GenericSequence  # 通用序列接口
+from dataclasses import dataclass  # 数据类装饰器，用于创建简单的数据结构
+from typing import Any, Generic, Optional, Union  # 类型提示
 
-from vllm.logger import init_logger
-from vllm.lora.request import LoRARequest
-from vllm.multimodal.inputs import MultiModalPlaceholderDict
-from vllm.sampling_params import RequestOutputKind
+import torch  # PyTorch深度学习框架
+from typing_extensions import TypeVar  # 类型变量，用于泛型编程
+
+# vLLM相关导入
+from vllm.logger import init_logger  # 日志初始化
+from vllm.lora.request import LoRARequest  # LoRA适配器请求
+from vllm.multimodal.inputs import MultiModalPlaceholderDict  # 多模态输入占位符字典
+from vllm.sampling_params import RequestOutputKind  # 请求输出类型枚举
 from vllm.sequence import (PromptLogprobs, RequestMetrics, SampleLogprobs,
-                           SequenceGroup, SequenceGroupBase, SequenceStatus)
+                           SequenceGroup, SequenceGroupBase, SequenceStatus)  # 序列相关类型
 
+# 初始化日志记录器
 logger = init_logger(__name__)
 
 
 @dataclass
 class CompletionOutput:
-    """The output data of one completion output of a request.
+    """单个补全候选（completion）的输出数据结构。
 
-    Args:
-        index: The index of the output in the request.
-        text: The generated output text.
-        token_ids: The token IDs of the generated output text.
-        cumulative_logprob: The cumulative log probability of the generated
-            output text.
-        logprobs: The log probabilities of the top probability words at each
-            position if the logprobs are requested.
-        finish_reason: The reason why the sequence is finished.
-        stop_reason: The stop string or token id that caused the completion
-            to stop, None if the completion finished for some other reason
-            including encountering the EOS token.
-        lora_request: The LoRA request that was used to generate the output.
+    参数:
+        index: 该候选在请求中的索引（用于对齐多路输出）。
+        text: 生成的文本内容（可能为增量）。
+        token_ids: 生成文本对应的 token 序列（可能为增量）。
+        cumulative_logprob: 累积对数概率（当请求 logprobs 时提供）。
+        logprobs: 每步的 top-k 对数概率（当请求 logprobs 时提供）。
+        finish_reason: 终止原因（如 `stop`、`length`、`eos_token` 等）。
+        stop_reason: 触发停止的停止词或 token id；若因其它原因终止则为 None。
+        lora_request: 生成时使用的 LoRA 适配请求（用于溯源与追踪）。
+
+    设计说明:
+        - 与 OpenAI 风格输出结构相近，便于上层服务对接；
+        - 支持增量更新场景：当使用 `RequestOutputKind.DELTA` 时，`text`/`token_ids`
+          仅携带新增片段，便于流式传输与前端拼接。
     """
 
-    index: int
-    text: str
-    token_ids: GenericSequence[int]
-    cumulative_logprob: Optional[float]
-    logprobs: Optional[SampleLogprobs]
-    finish_reason: Optional[str] = None
-    stop_reason: Union[int, str, None] = None
-    lora_request: Optional[LoRARequest] = None
+    # 数据属性定义
+    index: int  # 该候选在请求中的索引，用于对齐多路输出
+    text: str  # 生成的文本内容，可能为增量更新
+    token_ids: GenericSequence[int]  # 生成文本对应的token序列，可能为增量更新
+    cumulative_logprob: Optional[float]  # 累积对数概率，当请求logprobs时提供
+    logprobs: Optional[SampleLogprobs]  # 每步的top-k对数概率，当请求logprobs时提供
+    finish_reason: Optional[str] = None  # 终止原因，如'stop'、'length'、'eos_token'等
+    stop_reason: Union[int, str, None] = None  # 触发停止的停止词或token id，若因其它原因终止则为None
+    lora_request: Optional[LoRARequest] = None  # 生成时使用的LoRA适配请求，用于溯源与追踪
 
     def finished(self) -> bool:
-        return self.finish_reason is not None
+        """检查补全输出是否已完成
+
+        通过检查finish_reason是否为None来判断生成是否完成。
+
+        返回:
+            bool: 如果生成已完成则返回True，否则返回False
+        """
+        return self.finish_reason is not None  # 如果finish_reason不为None，说明生成已完成
 
     def __repr__(self) -> str:
-        return (f"CompletionOutput(index={self.index}, "
-                f"text={self.text!r}, "
-                f"token_ids={self.token_ids}, "
-                f"cumulative_logprob={self.cumulative_logprob}, "
-                f"logprobs={self.logprobs}, "
-                f"finish_reason={self.finish_reason}, "
-                f"stop_reason={self.stop_reason})")
+        """返回CompletionOutput对象的字符串表示
+
+        用于调试和日志记录，显示所有重要的属性值。
+
+        返回:
+            str: 包含所有属性的格式化字符串表示
+        """
+        return (f"CompletionOutput(index={self.index}, "  # 输出索引
+                f"text={self.text!r}, "  # 输出文本（使用repr格式）
+                f"token_ids={self.token_ids}, "  # token ID序列
+                f"cumulative_logprob={self.cumulative_logprob}, "  # 累积对数概率
+                f"logprobs={self.logprobs}, "  # 对数概率信息
+                f"finish_reason={self.finish_reason}, "  # 完成原因
+                f"stop_reason={self.stop_reason})")  # 停止原因
 
 
 @dataclass
 class PoolingOutput:
-    """The output data of one pooling output of a request.
+    """单次池化任务（如embedding/分类）的原始张量输出
 
-    Args:
-        data: The extracted hidden states.
+    该类封装了池化操作（如嵌入向量提取、分类logits等）的原始张量输出。
+    主要用于embedding、分类、评分等非生成任务的结果存储。
+
+    参数:
+        data: 从模型隐藏态提取或聚合得到的张量，包含池化操作的结果
     """
-    data: torch.Tensor
+    data: torch.Tensor  # 池化操作的输出张量
 
     def __repr__(self) -> str:
-        return (f"PoolingOutput(data={self.data})")
+        """返回PoolingOutput对象的字符串表示
+
+        用于调试和日志记录，显示张量数据的基本信息。
+
+        返回:
+            str: 包含张量信息的格式化字符串表示
+        """
+        return (f"PoolingOutput(data={self.data})")  # 输出张量信息
 
     def __eq__(self, other: object) -> bool:
-        return (isinstance(other, self.__class__) and bool(
-            (self.data == other.data).all()))
+        """比较两个PoolingOutput对象是否相等
+
+        通过比较张量数据来判断两个池化输出是否相等。
+
+        参数:
+            other: 要比较的另一个对象
+
+        返回:
+            bool: 如果两个对象类型相同且张量数据完全相等则返回True，否则返回False
+        """
+        return (isinstance(other, self.__class__) and bool(  # 检查类型是否相同
+            (self.data == other.data).all()))  # 检查张量数据是否完全相等
 
 
 class RequestOutput:
-    """The output data of a completion request to the LLM.
+    """一次补全请求的整体输出。
 
-    Args:
-        request_id: The unique ID of the request.
-        prompt: The prompt string of the request.
-                For encoder/decoder models, this is the
-                decoder input prompt.
-        prompt_token_ids: The token IDs of the prompt.
-                          For encoder/decoder models, this is the
-                          decoder input prompt token ids.
-        prompt_logprobs: The log probabilities to return per prompt token.
-        outputs: The output sequences of the request.
-        finished: Whether the whole request is finished.
-        metrics: Metrics associated with the request.
-        lora_request: The LoRA request that was used to generate the output.
-        encoder_prompt: The encoder prompt string of the request.
-                        None if decoder-only.
-        encoder_prompt_token_ids: The token IDs of the encoder prompt.
-                                  None if decoder-only.
-        num_cached_tokens: The number of tokens with prefix cache hit.
-        kv_transfer_params: The params for remote K/V transfer.
+    参数:
+        request_id: 请求唯一标识。
+        prompt: 文本提示（对 enc-dec 模型为解码端提示）。
+        prompt_token_ids: 提示对应的 token 序列（enc-dec 为解码端序列）。
+        prompt_logprobs: 每个提示 token 的对数概率（若请求）。
+        outputs: 候选输出序列列表（长度由 `n` 或 `best_of` 决定）。
+        finished: 该请求是否已经完全结束。
+        metrics: 与请求相关的指标统计（时延、token 数等）。
+        lora_request: 生成使用的 LoRA 请求（用于追踪）。
+        encoder_prompt: 编码端提示（decoder-only 模型为 None）。
+        encoder_prompt_token_ids: 编码端提示的 token 序列。
+        num_cached_tokens: 前缀缓存命中的 token 数，用于观测 prefix caching 效果。
+        kv_transfer_params: 远端 KV 迁移的参数（供上层传输或复用）。
+
+    设计说明:
+        - 提供 `add()` 方法支持增量合并流式结果；
+        - `from_seq_group()` 将底层 `SequenceGroup` 状态“装配”为用户友好结构，
+          同时根据 `output_kind` 控制是否返回中间结果（流式/最终）。
     """
 
     def __init__(
@@ -149,6 +190,7 @@ class RequestOutput:
             for i, completion in enumerate(self.outputs):
                 if completion.index == next_completion.index:
                     if aggregate:
+                        # 流式场景下累积文本/Token，保持输出顺序一致
                         # Merge outputs with same index
                         completion.text += next_completion.text
                         if not isinstance(completion.token_ids,
@@ -353,14 +395,13 @@ _O = TypeVar("_O", default=PoolingOutput)
 
 
 class PoolingRequestOutput(Generic[_O]):
-    """
-    The output data of a pooling request to the LLM.
+    """一次池化请求（如 embedding/分类/评分）的统一输出容器。
 
-    Args:
-        request_id (str): A unique identifier for the pooling request.
-        outputs (PoolingOutput): The pooling results for the given input.
-        prompt_token_ids (list[int]): A list of token IDs used in the prompt.
-        finished (bool): A flag indicating whether the pooling is completed.
+    参数:
+        request_id: 请求唯一标识。
+        outputs: 池化后的具体结果（见 `PoolingOutput`）。
+        prompt_token_ids: 输入提示对应的 token 序列。
+        finished: 是否完成。
     """
 
     def __init__(self, request_id: str, outputs: _O,
@@ -405,11 +446,10 @@ class RequestOutputFactory:
 
 @dataclass
 class EmbeddingOutput:
-    """The output data of one embedding output of a request.
+    """单条向量嵌入结果。
 
-    Args:
-        embedding: The embedding vector, which is a list of floats.
-        Its length depends on the hidden dimension of the model.
+    参数:
+        embedding: 浮点向量（长度等于模型隐藏维度）。
     """
     embedding: list[float]
 
@@ -443,11 +483,10 @@ class EmbeddingRequestOutput(PoolingRequestOutput[EmbeddingOutput]):
 
 @dataclass
 class ClassificationOutput:
-    """The output data of one classification output of a request.
+    """单条分类结果（概率向量）。
 
-    Args:
-        probs: The probability vector, which is a list of floats.
-        Its length depends on the number of classes.
+    参数:
+        probs: 每个类别的概率（长度等于类别数）。
     """
     probs: list[float]
 
@@ -482,10 +521,10 @@ class ClassificationRequestOutput(PoolingRequestOutput[ClassificationOutput]):
 
 @dataclass
 class ScoringOutput:
-    """The output data of one scoring output of a request.
+    """单条打分结果（标量）。
 
-    Args:
-        score: The similarity score, which is a scalar value.
+    参数:
+        score: 相似度或评分标量。
     """
     score: float
 

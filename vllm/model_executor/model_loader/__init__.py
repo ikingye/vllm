@@ -93,6 +93,7 @@ def register_model_loader(load_format: str):
         if not issubclass(model_loader_cls, BaseModelLoader):
             raise ValueError("The model loader must be a subclass of "
                              "`BaseModelLoader`.")
+        # 注册表支持热插拔，允许用户以load_format为键覆盖默认加载流程
         _LOAD_FORMAT_TO_MODEL_LOADER[load_format] = model_loader_cls
         logger.info("Registered model loader `%s` with load format `%s`",
                     model_loader_cls, load_format)

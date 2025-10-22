@@ -56,8 +56,10 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
                 before CPU block IDs.
         """
         reserved_blocks = 0
+        # 预先为GPU/CPU分配连续的全局block id，便于后续查表与交换
         block_ids = list(
             range(reserved_blocks, num_gpu_blocks + num_cpu_blocks))
+        # 若保留部分GPU块给驱动方使用，需要从可分配池中扣除
         num_gpu_blocks -= reserved_blocks
         gpu_block_ids = block_ids[:num_gpu_blocks]
         cpu_block_ids = block_ids[num_gpu_blocks:]
@@ -118,6 +120,7 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
 
     def allocate_or_get_null_block(self) -> Block:
         if self._null_block is None:
+            # null块实际上复用一个真实GPU块，用于在滑窗场景中占位
             self._null_block = NullBlock(
                 self.allocate_mutable_block(None, Device.GPU))
         return self._null_block
@@ -165,6 +168,7 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
             List[Block]: The newly allocated list of immutable blocks 
                 containing the provided block token IDs.
         """
+        # immutable块批量分配常用于prefill过程，尽量在一次调用里复用缓存
         return self._allocators[device].allocate_immutable_blocks(
             prev_block, block_token_ids, extra_hash=extra_hash)
 
@@ -270,6 +274,7 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
             Dict[int, int]: Swap mapping from source_device
                 on to dest_device.
         """
+        # 在源设备上记录交换前的块id，便于建立映射
         src_block_ids = [block.block_id for block in blocks]
         self._allocators[src_device].swap_out(blocks)
         self._allocators[dst_device].swap_in(blocks)
@@ -278,6 +283,7 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
         current_swap_mapping: Dict[int, int] = {}
         for src_block_id, dst_block_id in zip(src_block_ids, dst_block_ids):
             if src_block_id is not None and dst_block_id is not None:
+                # 维护全局swap表：调度器一次迭代可能触发多次swap，需累计
                 self._swap_mapping[src_block_id] = dst_block_id
                 current_swap_mapping[src_block_id] = dst_block_id
         return current_swap_mapping
@@ -297,6 +303,7 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
                 Non full blocks are ignored when deciding the number
                 of blocks to touch.
         """
+        # 只统计已满的块可减少不必要的驱逐，空洞块由append_slots补齐
         return self._allocators[device].get_num_full_blocks_touched(blocks)
 
     def clear_copy_on_writes(self) -> List[Tuple[int, int]]:
@@ -357,6 +364,7 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
         Returns:
             List[Tuple[int, int]]: A mapping of source to destination block IDs.
         """
+        # 返回值用于通知上层执行器完成实际的数据搬运
         mapping = self._swap_mapping.copy()
         self._swap_mapping.clear()
         return list(mapping.items())

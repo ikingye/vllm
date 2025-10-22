@@ -83,6 +83,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
             # and so the sequence stretches one more block at the beginning
             # For example, if sliding_window is 3 and block_size is 4,
             # we may need 2 blocks when the second block only holds 1 token.
+            # 预先求出滑动窗口下需要容纳的最大块数，后续调度时直接使用该上界避免反复计算
             self.max_block_sliding_window = num_blocks + 1
 
         self.watermark = watermark
@@ -116,6 +117,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
         check_no_caching_or_swa_for_blockmgr_encdec(self, seq_group)
 
         seq = seq_group.get_seqs(status=SequenceStatus.WAITING)[0]
+        # 预估首个序列在最坏情况下一次性需要的块数（包含lookahead)
         num_required_blocks = BlockTable.get_num_required_blocks(
             seq.get_token_ids(),
             block_size=self.block_size,
@@ -138,6 +140,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
             device=Device.GPU)
 
         # Use watermark to avoid frequent cache eviction.
+        # 若预扣除新请求后低于watermark，直接判定无法分配，避免频繁换入/换出
         if (self.num_total_gpu_blocks - num_required_blocks
                 < self.watermark_blocks):
             return AllocStatus.NEVER
@@ -173,6 +176,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
         # NOTE: Here we assume that all sequences in the group have the same
         # prompt.
         seq = waiting_seqs[0]
+        # 以首个序列为模板分配块表，后续beam会复用或复制该结构
         block_table: BlockTable = self._allocate_sequence(seq)
         self.block_tables[seq.seq_id] = block_table
 
@@ -181,6 +185,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
 
         # Assign the block table for each sequence.
         for seq in waiting_seqs[1:]:
+            # fork基于写时复制：共享历史token块，直到有分支写入才进行CoW拆分
             self.block_tables[seq.seq_id] = block_table.fork()
 
             # Track seq
@@ -231,6 +236,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
 
         num_free_gpu_blocks = self.block_allocator.get_num_free_blocks(
             Device.GPU)
+        # 最坏情况下每个被触及的块都会触发CoW，因此只要剩余块数不足就提前拒绝，避免执行期溢出
         return num_touched_blocks <= num_free_gpu_blocks
 
     def append_slots(
@@ -241,6 +247,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
 
         block_table = self.block_tables[seq.seq_id]
 
+        # 追加之前未登记的token并预留lookahead槽位，extra_hash确保前缀缓存命中一致
         block_table.append_token_ids(
             token_ids=block_table.get_unseen_token_ids(seq.get_token_ids()),
             num_lookahead_slots=num_lookahead_slots,
@@ -248,6 +255,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
             extra_hash=seq.extra_hash(),
         )
         # Return any new copy-on-writes.
+        # 追加token后可能触发块的写时复制，这里返回新旧块id映射供执行器同步缓存位置
         new_cows = self.block_allocator.clear_copy_on_writes()
         return new_cows
 
@@ -329,6 +337,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
                 self._computed_blocks_tracker.get_num_cached_tokens(seq))
             assert num_cached_tokens % self.block_size == 0
             num_cached_blocks = num_cached_tokens // self.block_size
+            # 已命中缓存的块位全部在序列前缀，可安全跳过prefill
             computed_block_ids = all_blocks[:num_cached_blocks]
             computed_seq_block_ids.append(computed_block_ids)
 
@@ -387,6 +396,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
             self.block_tables[seq.seq_id].update(blocks)
 
             seq_physical_block_id_mapping = {
+                # 映射为全局block id，便于执行器生成具体DMA指令
                 self.block_allocator.get_physical_block_id(
                     Device.CPU, cpu_block_id):
                 self.block_allocator.get_physical_block_id(
@@ -502,6 +512,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
                 blocks.extend(block_table.blocks)
         # Compute the number of full blocks to touch and add it to the
         # existing count of blocks to touch.
+        # 这里再叠加完整块的占用，等价于请求所需的总块数预算
         num_blocks_touched += self.block_allocator.get_num_full_blocks_touched(
             blocks, device=device)
 
@@ -511,6 +522,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
 
         if self.block_allocator.get_num_total_blocks(
                 device) < num_blocks_touched:
+            # 总量不足说明即便驱逐所有块也不够用，直接判定永久失败
             return AllocStatus.NEVER
         elif self.block_allocator.get_num_free_blocks(
                 device) - num_blocks_touched >= watermark_blocks:

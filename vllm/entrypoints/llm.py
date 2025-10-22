@@ -65,95 +65,40 @@ _R = TypeVar("_R", default=Any)
 
 
 class LLM:
-    """An LLM for generating texts from given prompts and sampling parameters.
+    """面向用户的 LLM 高级入口：根据给定的提示与采样参数生成文本。
 
-    This class includes a tokenizer, a language model (possibly distributed
-    across multiple GPUs), and GPU memory space allocated for intermediate
-    states (aka KV cache). Given a batch of prompts and sampling parameters,
-    this class generates texts from the model, using an intelligent batching
-    mechanism and efficient memory management.
+    该类内部包含分词器、语言模型（可分布于多块 GPU）以及用于中间状态（KV Cache）的 GPU 内存。
+    给定一批 prompts 与采样参数后，类会通过智能批处理与高效内存管理完成生成。
 
-    Args:
-        model: The name or path of a HuggingFace Transformers model.
-        tokenizer: The name or path of a HuggingFace Transformers tokenizer.
-        tokenizer_mode: The tokenizer mode. "auto" will use the fast tokenizer
-            if available, and "slow" will always use the slow tokenizer.
-        skip_tokenizer_init: If true, skip initialization of tokenizer and
-            detokenizer. Expect valid prompt_token_ids and None for prompt
-            from the input.
-        trust_remote_code: Trust remote code (e.g., from HuggingFace) when
-            downloading the model and tokenizer.
-        allowed_local_media_path: Allowing API requests to read local images
-            or videos from directories specified by the server file system.
-            This is a security risk. Should only be enabled in trusted
-            environments.
-        tensor_parallel_size: The number of GPUs to use for distributed
-            execution with tensor parallelism.
-        dtype: The data type for the model weights and activations. Currently,
-            we support `float32`, `float16`, and `bfloat16`. If `auto`, we use
-            the `torch_dtype` attribute specified in the model config file.
-            However, if the `torch_dtype` in the config is `float32`, we will
-            use `float16` instead.
-        quantization: The method used to quantize the model weights. Currently,
-            we support "awq", "gptq", and "fp8" (experimental).
-            If None, we first check the `quantization_config` attribute in the
-            model config file. If that is None, we assume the model weights are
-            not quantized and use `dtype` to determine the data type of
-            the weights.
-        revision: The specific model version to use. It can be a branch name,
-            a tag name, or a commit id.
-        tokenizer_revision: The specific tokenizer version to use. It can be a
-            branch name, a tag name, or a commit id.
-        seed: The seed to initialize the random number generator for sampling.
-        gpu_memory_utilization: The ratio (between 0 and 1) of GPU memory to
-            reserve for the model weights, activations, and KV cache. Higher
-            values will increase the KV cache size and thus improve the model's
-            throughput. However, if the value is too high, it may cause out-of-
-            memory (OOM) errors.
-        swap_space: The size (GiB) of CPU memory per GPU to use as swap space.
-            This can be used for temporarily storing the states of the requests
-            when their `best_of` sampling parameters are larger than 1. If all
-            requests will have `best_of=1`, you can safely set this to 0.
-            Noting that `best_of` is only supported in V0. Otherwise, too small
-            values may cause out-of-memory (OOM) errors.
-        cpu_offload_gb: The size (GiB) of CPU memory to use for offloading
-            the model weights. This virtually increases the GPU memory space
-            you can use to hold the model weights, at the cost of CPU-GPU data
-            transfer for every forward pass.
-        enforce_eager: Whether to enforce eager execution. If True, we will
-            disable CUDA graph and always execute the model in eager mode.
-            If False, we will use CUDA graph and eager execution in hybrid.
-        max_seq_len_to_capture: Maximum sequence len covered by CUDA graphs.
-            When a sequence has context length larger than this, we fall back
-            to eager mode. Additionally for encoder-decoder models, if the
-            sequence length of the encoder input is larger than this, we fall
-            back to the eager mode.
-        disable_custom_all_reduce: See
-            [ParallelConfig][vllm.config.ParallelConfig].
-        disable_async_output_proc: Disable async output processing.
-            This may result in lower performance.
-        hf_token: The token to use as HTTP bearer authorization for remote files
-            . If `True`, will use the token generated when running
-            `huggingface-cli login` (stored in `~/.huggingface`).
-        hf_overrides: If a dictionary, contains arguments to be forwarded to the
-            HuggingFace config. If a callable, it is called to update the
-            HuggingFace config.
-        mm_processor_kwargs: Arguments to be forwarded to the model's processor
-            for multi-modal data, e.g., image processor. Overrides for the
-            multi-modal processor obtained from `AutoProcessor.from_pretrained`.
-            The available overrides depend on the model that is being run.
-            For example, for Phi-3-Vision: `{"num_crops": 4}`.
-        override_pooler_config: Initialize non-default pooling config or
-            override default pooling config for the pooling model.
-            e.g. `PoolerConfig(pooling_type="mean", normalize=False)`.
-        compilation_config: Either an integer or a dictionary. If it is an
-            integer, it is used as the level of compilation optimization. If it
-            is a dictionary, it can specify the full compilation configuration.
-        **kwargs: Arguments for [`EngineArgs`][vllm.EngineArgs].
+    参数:
+        model: HuggingFace Transformers 模型的名称或路径。
+        tokenizer: 分词器名称或路径。
+        tokenizer_mode: 分词器模式。"auto" 会优先使用 fast 版本，"slow" 强制使用 slow 版本。
+        skip_tokenizer_init: 若为 True，跳过分词器与反分词器初始化（要求输入中提供有效的 token IDs）。
+        trust_remote_code: 拉取远程模型/分词器时信任其自定义代码（存在安全风险，仅在可信环境开启）。
+        allowed_local_media_path: 允许从本地路径读取多媒体数据（存在安全风险，仅在可信环境开启）。
+        tensor_parallel_size: 使用的张量并行 GPU 数量。
+        dtype: 模型权重与激活的数据类型。支持 `float32`/`float16`/`bfloat16` 或 `auto`。
+        quantization: 量化方法，支持 "awq"、"gptq"、"fp8"（实验性）。
+        revision/tokenizer_revision: 指定使用的模型/分词器版本（分支、tag 或 commit）。
+        seed: 采样的随机种子。
+        gpu_memory_utilization: 每块 GPU 预留用于权重、激活与 KV Cache 的比例（0~1）。
+        swap_space: 每块 GPU 可用的 CPU 交换区大小（GiB）。
+        cpu_offload_gb: 将部分权重卸载到 CPU 的内存大小（GiB）。
+        enforce_eager: 是否强制使用 eager 执行（禁用 CUDA 图），便于调试但性能可能较低。
+        max_seq_len_to_capture: CUDA 图覆盖的最大序列长度，超过则回退到 eager 执行。
+        disable_custom_all_reduce: 见 `ParallelConfig`。
+        disable_async_output_proc: 禁用异步输出处理（可能降低性能）。
+        hf_token: 访问远程文件的鉴权 token；若 True 则使用本地登录缓存。
+        hf_overrides: 传入或回调以修改 HF 配置的字段。
+        mm_processor_kwargs: 多模态处理器额外参数（例如图像处理裁剪数等）。
+        override_pooler_config: 自定义或覆盖 pooling 模型的默认配置。
+        compilation_config: 编译优化级别或完整编译配置（整型或字典）。
+        **kwargs: 传递给 `EngineArgs` 的其他参数。
 
-    Note:
-        This class is intended to be used for offline inference. For online
-        serving, use the [AsyncLLMEngine][vllm.AsyncLLMEngine] class instead.
+    说明:
+        - 此类用于离线推理（批量处理使用场景）。在线服务请使用 `AsyncLLMEngine`。
+        - 该类对 `LLMEngine` 做了进一步封装，提供更友好的使用 API。
     """
 
     DEPRECATE_LEGACY: ClassVar[bool] = True
@@ -200,7 +145,13 @@ class LLM:
                                            CompilationConfig]] = None,
         **kwargs,
     ) -> None:
-        """LLM constructor."""
+        """构造 LLM 高级入口实例。
+
+        设计原因:
+            - 将用户侧的高层参数集中映射为 `EngineArgs`，统一由 `LLMEngine` 消化，
+              从而在 V0 与 V1 两套底层实现之间保持一致的用户接口与行为。
+            - 在此处完成对可选编译配置与 HF 覆盖项的标准化，尽早暴露参数错误。
+        """
 
         if "disable_log_stats" not in kwargs:
             kwargs["disable_log_stats"] = True
@@ -416,37 +367,92 @@ class LLM:
         lora_request: Optional[Union[list[LoRARequest], LoRARequest]] = None,
         priority: Optional[list[int]] = None,
     ) -> list[RequestOutput]:
-        """Generates the completions for the input prompts.
+        """根据输入prompts生成补全结果：vLLM的高级文本生成接口
 
-        This class automatically batches the given prompts, considering
-        the memory constraint. For the best performance, put all of your prompts
-        into a single list and pass it to this method.
+        这是vLLM面向用户的主要文本生成方法，提供了简单易用的批量文本生成功能。
+        该方法自动处理批处理、内存管理、LoRA适配器等复杂细节，让用户专注于
+        业务逻辑。
 
-        Args:
-            prompts: The prompts to the LLM. You may pass a sequence of prompts
-                for batch inference. See [PromptType][vllm.inputs.PromptType]
-                for more details about the format of each prompts.
-            sampling_params: The sampling parameters for text generation. If
-                None, we use the default sampling parameters.
-                When it is a single value, it is applied to every prompt.
-                When it is a list, the list must have the same length as the
-                prompts and it is paired one by one with the prompt.
-            use_tqdm: If `True`, shows a tqdm progress bar.
-                If a callable (e.g., `functools.partial(tqdm, leave=False)`),
-                it is used to create the progress bar.
-                If `False`, no progress bar is created.
-            lora_request: LoRA request to use for generation, if any.
-            priority: The priority of the requests, if any.
-                Only applicable when priority scheduling policy is enabled.
+        核心特性:
+            - 自动批处理：智能合并多个请求，提高GPU利用率
+            - 内存优化：动态管理KV缓存，支持长序列生成
+            - LoRA支持：支持动态加载和使用LoRA适配器
+            - 多模态：支持文本、图像、音频等多模态输入
+            - 进度显示：可选的进度条显示，便于监控生成进度
 
-        Returns:
-            A list of `RequestOutput` objects containing the
-            generated completions in the same order as the input prompts.
+        使用建议:
+            - 将全部prompts放进同一个列表传入以获得最佳吞吐量
+            - sampling_params可以是单个对象（广播到所有样本）或与prompts等长的列表
+            - 对于大批量请求，建议使用AsyncLLMEngine以获得更好的并发性能
 
-        Note:
-            Using `prompts` and `prompt_token_ids` as keyword parameters is
-            considered legacy and may be deprecated in the future. You should
-            instead pass them via the `inputs` parameter.
+        参数:
+            prompts: 输入给LLM的提示，支持多种格式：
+                - 字符串：单个文本提示
+                - 字符串列表：多个文本提示
+                - PromptType：结构化提示对象，支持多模态输入
+                - PromptType列表：多个结构化提示
+            sampling_params: 文本生成的采样参数，控制生成行为：
+                - None：使用默认采样参数
+                - SamplingParams：单个参数对象，应用到所有提示
+                - SamplingParams列表：与prompts一一对应的参数列表
+            prompt_token_ids: 预编码的token ID列表（历史用法，建议使用prompts参数）
+            use_tqdm: 进度条显示选项：
+                - True：显示默认进度条
+                - False：不显示进度条
+                - Callable：自定义进度条函数
+            lora_request: LoRA适配器请求，支持动态模型适配：
+                - None：不使用LoRA适配器
+                - LoRARequest：单个适配器请求
+                - LoRARequest列表：与prompts一一对应的适配器列表
+            priority: 请求优先级列表（仅在启用优先级调度时生效）
+
+        返回:
+            list[RequestOutput]: 与输入prompts顺序一致的生成结果列表
+                每个RequestOutput包含：
+                - request_id: 请求唯一标识符
+                - prompt: 原始提示文本
+                - outputs: 生成结果列表（每个output包含text、token_ids等）
+                - finished: 是否完成生成
+                - metrics: 性能指标（延迟、token数等）
+
+        异常:
+            ValueError: 当模型不是生成类型时抛出
+            ValueError: 当prompts和prompt_token_ids长度不匹配时抛出
+
+        示例:
+        ```python
+        # 基本文本生成
+        llm = LLM("microsoft/DialoGPT-medium")
+        outputs = llm.generate(["你好，世界！", "什么是人工智能？"])
+
+        # 使用自定义采样参数
+        sampling_params = SamplingParams(temperature=0.8, top_p=0.9, max_tokens=100)
+        outputs = llm.generate("解释深度学习", sampling_params)
+
+        # 批量生成with不同参数
+        prompts = ["问题1", "问题2", "问题3"]
+        params = [
+            SamplingParams(temperature=0.0),  # 确定性生成
+            SamplingParams(temperature=0.7),  # 创造性生成
+            SamplingParams(temperature=1.0)   # 高随机性生成
+        ]
+        outputs = llm.generate(prompts, params)
+
+        # 使用LoRA适配器
+        lora_request = LoRARequest("my_lora", 1, "/path/to/lora")
+        outputs = llm.generate("提示文本", lora_request=lora_request)
+        ```
+
+        性能优化建议:
+            - 批量处理：将多个请求合并为一次调用
+            - 合理设置max_tokens：避免生成过长的文本
+            - 使用适当的temperature：平衡创造性和一致性
+            - 考虑使用AsyncLLMEngine：对于高并发场景
+
+        注意事项:
+            - 该方法会阻塞直到所有请求完成
+            - 对于实时应用，建议使用AsyncLLMEngine
+            - prompt_token_ids参数属于历史用法，可能在未来版本中被移除
         """
         model_config = self.llm_engine.model_config
         runner_type = model_config.runner_type
@@ -800,55 +806,94 @@ class LLM:
         chat_template_kwargs: Optional[dict[str, Any]] = None,
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
     ) -> list[RequestOutput]:
-        """
-        Generate responses for a chat conversation.
+        """生成聊天对话的回复：vLLM的对话生成接口
 
-        The chat conversation is converted into a text prompt using the
-        tokenizer and calls the [generate][] method to generate the
-        responses.
+        这是vLLM专门为聊天对话场景设计的高级接口，支持多轮对话、
+        多模态输入、工具调用等功能。该方法将聊天消息转换为适合模型
+        的提示格式，然后调用底层的generate方法进行文本生成。
 
-        Multi-modal inputs can be passed in the same way you would pass them
-        to the OpenAI API.
+        核心特性:
+            - 多轮对话：支持完整的对话历史管理
+            - 多模态支持：支持文本、图像、音频等多种输入类型
+            - 模板系统：支持自定义聊天模板和格式
+            - 工具调用：支持函数调用和工具使用
+            - 批量处理：支持同时处理多个对话
 
-        Args:
-            messages: A list of conversations or a single conversation.
+        工作流程:
+            1. 解析聊天消息，提取角色和内容
+            2. 应用聊天模板，将消息转换为模型输入格式
+            3. 处理多模态数据（图像、音频等）
+            4. 调用generate方法进行文本生成
+            5. 返回格式化的生成结果
 
-                - Each conversation is represented as a list of messages.
-                - Each message is a dictionary with 'role' and 'content' keys.
+        参数:
+            messages: 聊天消息列表，支持两种格式：
+                - 单个对话：list[ChatCompletionMessageParam]
+                - 多个对话：list[list[ChatCompletionMessageParam]]
+                每个消息包含'role'（user/assistant/system）和'content'字段
+            sampling_params: 采样参数，控制生成行为：
+                - None：使用默认参数
+                - SamplingParams：单个参数对象
+                - list[SamplingParams]：与对话一一对应的参数列表
+            use_tqdm: 进度条显示选项
+            lora_request: LoRA适配器请求，用于模型微调
+            chat_template: 自定义聊天模板，如果不提供则使用模型默认模板
+            chat_template_content_format: 消息内容格式：
+                - "string"：将内容渲染为字符串
+                - "openai"：将内容渲染为OpenAI格式的字典列表
+                - "auto"：自动检测格式
+            add_generation_prompt: 是否添加生成提示符
+            continue_final_message: 是否继续最后一条消息而不是开始新对话
+            tools: 可用工具列表，用于函数调用
+            chat_template_kwargs: 传递给聊天模板的额外参数
+            mm_processor_kwargs: 多模态处理器的参数覆盖
 
-            sampling_params: The sampling parameters for text generation.
-                If None, we use the default sampling parameters. When it
-                is a single value, it is applied to every prompt. When it
-                is a list, the list must have the same length as the
-                prompts and it is paired one by one with the prompt.
-            use_tqdm: If `True`, shows a tqdm progress bar.
-                If a callable (e.g., `functools.partial(tqdm, leave=False)`),
-                it is used to create the progress bar.
-                If `False`, no progress bar is created.
-            lora_request: LoRA request to use for generation, if any.
-            chat_template: The template to use for structuring the chat.
-                If not provided, the model's default chat template will be used.
-            chat_template_content_format: The format to render message content.
+        返回:
+            list[RequestOutput]: 生成结果列表，与输入对话顺序一致
 
-                - "string" will render the content as a string.
-                  Example: `"Who are you?"`
-                - "openai" will render the content as a list of dictionaries,
-                  similar to OpenAI schema.
-                  Example: `[{"type": "text", "text": "Who are you?"}]`
+        示例:
+        ```python
+        # 基本对话
+        messages = [
+            {"role": "user", "content": "你好，请介绍一下自己"},
+            {"role": "assistant", "content": "你好！我是一个AI助手..."},
+            {"role": "user", "content": "你能帮我做什么？"}
+        ]
+        outputs = llm.chat(messages)
 
-            add_generation_prompt: If True, adds a generation template
-                to each message.
-            continue_final_message: If True, continues the final message in
-                the conversation instead of starting a new one. Cannot be
-                `True` if `add_generation_prompt` is also `True`.
-            chat_template_kwargs: Additional kwargs to pass to the chat
-                template.
-            mm_processor_kwargs: Multimodal processor kwarg overrides for this
-                chat request. Only used for offline requests.
+        # 多模态对话
+        messages = [
+            {"role": "user", "content": [
+                {"type": "text", "text": "这张图片里有什么？"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}
+            ]}
+        ]
+        outputs = llm.chat(messages)
 
-        Returns:
-            A list of `RequestOutput` objects containing the generated
-            responses in the same order as the input messages.
+        # 批量对话处理
+        conversations = [
+            [{"role": "user", "content": "问题1"}],
+            [{"role": "user", "content": "问题2"}]
+        ]
+        outputs = llm.chat(conversations)
+
+        # 使用工具调用
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "获取天气信息",
+                "parameters": {...}
+            }
+        }]
+        outputs = llm.chat(messages, tools=tools)
+        ```
+
+        注意事项:
+            - 多模态输入需要模型支持相应的模态
+            - 工具调用需要模型具备函数调用能力
+            - 长对话历史可能影响生成质量和速度
+            - 建议合理设置max_tokens以避免生成过长回复
         """
         list_of_messages: list[list[ChatCompletionMessageParam]]
 

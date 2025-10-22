@@ -36,6 +36,7 @@ def _add_attn_metadata_broadcastable_dict(
     AttentionMetadata fields.
     """
     if attn_metadata is not None:
+        # 将注意力元数据拆成普通tensor字段，方便跨进程广播
         tensor_dict.update(attn_metadata.asdict_zerocopy())
 
 
@@ -54,6 +55,7 @@ def _init_attn_metadata_from_tensor_dict(
             if field.name == "input_positions":
                 valid_attn_kwargs[field.name] = tensor_dict[field.name]
             else:
+                # 只保留初始化需要的字段，其余留给后续tensor_dict
                 valid_attn_kwargs[field.name] = tensor_dict.pop(field.name)
 
     attn_metadata = attn_backend.make_metadata(**valid_attn_kwargs)
@@ -90,6 +92,7 @@ def _add_sampling_metadata_broadcastable_dict(
     SamplingMetadata fields.
     """
     if sampling_metadata is not None:
+        # 仅广播采样所需的关键索引，其余字段由worker本地重建
         tensor_dict["selected_token_indices"] = (
             sampling_metadata.selected_token_indices)
 
@@ -104,8 +107,10 @@ def _init_frozen_model_input_from_tensor_dict(
     for field in dataclasses.fields(frozen_model_input_cls):
         val = tensor_dict.pop(field.name, None)
         if val is not None:
+            # 仅保留模型输入定义的字段，其它数据仍留在tensor_dict
             valid_tensor_kwargs[field.name] = val
 
+    # 构造冻结的模型输入对象，供后续worker直接使用
     frozen_model_input = frozen_model_input_cls(**valid_tensor_kwargs)
     tensor_dict["frozen_model_input"] = frozen_model_input
     return tensor_dict
@@ -195,6 +200,7 @@ class ModelRunnerBase(ABC, Generic[T]):
         self.observability_config = vllm_config.observability_config
 
     # Map of request_id -> generator used for seeded random sampling
+    # 按请求缓存随机数生成器，实现可重复的抽样轨迹
     generators: Dict[str, torch.Generator] = {}
 
     @abstractmethod
@@ -219,6 +225,8 @@ class ModelRunnerBase(ABC, Generic[T]):
         Prepare the inputs to ModelRunnerBase.execute_model from an execution
         request. This method may move data to the worker's local device. It is
         not allowed to communicate with other workers or devices.
+
+        注意：仅负责当前worker本地的数据搬运与张量构造，严禁在此处发起跨worker通信。
         """
         raise NotImplementedError
 
@@ -231,10 +239,12 @@ class ModelRunnerBase(ABC, Generic[T]):
         supported_tasks = list[GenerationTask]()
 
         if is_text_generation_model(model):
+            # 标准文本生成接口
             supported_tasks.append("generate")
 
         if supports_transcription(model):
             if model.supports_transcription_only:
+                # Whisper等模型只支持语音转写
                 return ["transcription"]
 
             supported_tasks.append("transcription")
@@ -268,6 +278,8 @@ class ModelRunnerBase(ABC, Generic[T]):
     ) -> Optional[List[SamplerOutput]]:
         """
         Execute the model on the given input.
+
+        子类需在此完成一次前向推理，并返回采样器输出；若模型是池化任务，可返回None。
         """
         raise NotImplementedError
 
@@ -279,6 +291,7 @@ class ModelRunnerBase(ABC, Generic[T]):
         # Clean up generators from completed requests
         if finished_request_ids:
             for request_id in finished_request_ids:
+                # 请求结束后及时回收生成器，避免状态泄漏
                 self.generators.pop(request_id, None)
 
         return self.generators

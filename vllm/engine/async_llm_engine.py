@@ -72,8 +72,12 @@ STOP_ITERATION = Exception()  # Sentinel
 
 
 class AsyncStream:
-    """A stream of RequestOutputs or PoolingRequestOutputs for a request
-    that can be iterated over asynchronously via an async generator."""
+    """单个请求的异步输出流，承载 RequestOutput/PoolingRequestOutput。
+
+    设计原因:
+        - 通过 `async generator` 向上游逐步产出增量结果，适配流式响应与长序列生成。
+        - 结合 `finish()` 与异常传播机制，可优雅结束或中断生成过程。
+    """
 
     def __init__(self, request_id: str, cancel: Callable[[str], None]) -> None:
         self.request_id = request_id
@@ -83,6 +87,10 @@ class AsyncStream:
 
     def put(self, item: Union[RequestOutput, PoolingRequestOutput,
                               Exception]) -> None:
+        """向流中投递一条结果或异常。
+
+        若流已结束（`finished=True`），则忽略投递以避免重复结束或脏写。
+        """
         if not self._finished:
             self._queue.put_nowait(item)
 
@@ -90,6 +98,11 @@ class AsyncStream:
         self,
         exception: Optional[Union[BaseException, Type[BaseException]]] = None,
     ) -> None:
+        """结束当前流。
+
+        参数:
+            exception: 若提供，则以异常形式结束流；否则用哨兵值正常结束。
+        """
         if not self._finished:
             self._finished = True
             self._queue.put_nowait(
@@ -102,8 +115,10 @@ class AsyncStream:
     async def generator(
         self
     ) -> AsyncGenerator[Union[RequestOutput, PoolingRequestOutput], None]:
+        """异步生成器：逐条产出请求的增量结果，直至完成或被取消。"""
         try:
             while True:
+                # 阻塞等待引擎线程投递的新结果或终止信号
                 result = await self._queue.get()
                 if self._is_raisable(result):
                     if result == STOP_ITERATION:
@@ -122,7 +137,12 @@ class AsyncStream:
 
 
 class RequestTracker:
-    """Synchronous abstraction for tracking requests."""
+    """请求跟踪器（同步抽象），负责在前台与引擎后台循环之间传递新增/终止请求与输出。
+
+    设计原因:
+        - 将前台 API 调用与后台引擎循环解耦：前台仅负责入队/出队与事件通知，
+          后台统一拉取并驱动引擎，简化并发控制。
+    """
 
     def __init__(self) -> None:
         self._request_streams: Dict[str, AsyncStream] = {}
@@ -140,8 +160,10 @@ class RequestTracker:
     def propagate_exception(self,
                             exc: Exception,
                             request_id: Optional[str] = None) -> None:
-        """Propagate an exception to request streams
-        (all if request_id is None)."""
+        """将异常传播到指定请求（或全部请求）的输出流。
+
+        用于在后台循环发生不可恢复错误时，尽快通知上游消费协程。
+        """
         if request_id is not None:
             self.abort_request(request_id, exception=exc)
         else:
@@ -178,7 +200,7 @@ class RequestTracker:
                           exception: BaseException,
                           *,
                           verbose: bool = False) -> None:
-        """Propagate an exception from the engine."""
+        """处理来自引擎的异常：将异常传播到对应请求流并结束该流。"""
         if verbose:
             logger.info("Finished request %s.", request_id)
         self.abort_request(request_id, exception=exception)
@@ -188,8 +210,10 @@ class RequestTracker:
                     *,
                     verbose: bool = False,
                     **engine_add_request_kwargs) -> AsyncStream:
-        """Add a request to be sent to the engine on the next background
-        loop iteration."""
+        """登记新请求以在下一轮后台循环中发送至引擎。
+
+        返回对应的 `AsyncStream`，调用方可据此异步消费增量结果。
+        """
         if request_id in self._request_streams:
             raise KeyError(f"Request {request_id} already exists.")
 
@@ -213,7 +237,7 @@ class RequestTracker:
                       exception: Optional[Union[BaseException,
                                                 Type[BaseException]]] = None,
                       verbose: bool = False) -> None:
-        """Abort a request during next background loop iteration."""
+        """请求在下一轮后台循环中中止指定请求，并结束其流（可携带异常）。"""
         if verbose:
             logger.info("Aborted request %s.", request_id)
 
@@ -224,8 +248,7 @@ class RequestTracker:
             stream.finish(exception=exception)
 
     def get_new_and_aborted_requests(self) -> Tuple[List[Dict], Set[str]]:
-        """Get the new requests and finished requests to be
-        sent to the engine."""
+        """提取待发送到引擎的新请求列表与需要中止的请求集合。"""
         new_requests: List[Dict] = []
         finished_requests: Set[str] = set()
 
@@ -241,6 +264,7 @@ class RequestTracker:
                 stream.finish(asyncio.CancelledError)
                 finished_requests.discard(request_id)
             else:
+                # 将请求ID映射到其异步流，方便后台循环回填输出
                 self._request_streams[request_id] = stream
                 new_requests.append(new_request)
 
@@ -264,14 +288,13 @@ class _AsyncLLMEngine(LLMEngine):
     async def step_async(
         self, virtual_engine: int
     ) -> List[Union[RequestOutput, PoolingRequestOutput]]:
-        """Performs one decoding iteration and returns newly generated results.
-        The workers are ran asynchronously if possible.
+        """执行一次异步解码迭代并返回新增结果（尽可能异步驱动工作进程）。
 
-        This function performs one decoding iteration of the engine. It first
-        schedules the sequences to be executed in the next iteration and the
-        token blocks to be swapped in/out/copy. Then, it executes the model
-        and updates the scheduler with the model outputs. Finally, it decodes
-        the sequences and returns the newly generated results.
+        流程:
+            1) 调度下轮要执行的序列与需要 swap/copy 的 KV 块；
+            2) 触发模型异步执行；
+            3) 将输出应用到序列组，做采样/聚合；
+            4) 生成请求级输出并返回。
         """
         # these are cached outputs from previous iterations. None if on first
         # iteration
@@ -488,21 +511,15 @@ class _AsyncLLMEngine(LLMEngine):
 
 
 class AsyncLLMEngine(EngineClient):
-    """An asynchronous wrapper for [`LLMEngine`][vllm.LLMEngine].
+    """[`LLMEngine`][vllm.LLMEngine] 的异步包装器。
 
-    This class is used to wrap the [`LLMEngine`][vllm.LLMEngine] class to
-    make it asynchronous. It uses asyncio to create a background loop that keeps
-    processing incoming requests. The [`LLMEngine`][vllm.LLMEngine] is kicked
-    by the generate method when there are requests in the waiting queue. The
-    generate method yields the outputs from the [`LLMEngine`][vllm.LLMEngine]
-    to the caller.
+    通过 `asyncio` 运行一个后台事件循环来持续处理请求：前台登记/中止请求，
+    后台循环定期拉取并驱动引擎异步迭代，随后将增量结果推送到各自的 `AsyncStream`。
 
-    Args:
-        log_requests: Whether to log the requests.
-        start_engine_loop: If True, the background task to run the engine
-            will be automatically started in the generate call.
-        *args: Arguments for [`LLMEngine`][vllm.LLMEngine].
-        **kwargs: Arguments for [`LLMEngine`][vllm.LLMEngine].
+    参数:
+        log_requests: 是否记录请求完成与中止日志。
+        start_engine_loop: 是否在首次 `generate` 时自动启动后台引擎循环。
+        *args/**kwargs: 透传给 `LLMEngine` 的构造参数。
     """
 
     _engine_class: Type[_AsyncLLMEngine] = _AsyncLLMEngine
@@ -648,7 +665,10 @@ class AsyncLLMEngine(EngineClient):
         return await self.engine.get_tokenizer_async(lora_request)
 
     def start_background_loop(self) -> None:
-        """Start the background loop."""
+        """启动后台引擎循环。
+
+        若已出错或正在运行，将抛出异常以避免重复或非法状态。
+        """
         if self.errored:
             raise AsyncEngineDeadError(
                 "Background loop has errored already.") from self._errored_with
@@ -664,29 +684,24 @@ class AsyncLLMEngine(EngineClient):
         self.background_loop = asyncio.shield(self._background_loop_unshielded)
 
     def shutdown_background_loop(self) -> None:
-        """
-        Shut down the background loop.
-
-        This method needs to be called during cleanup to remove
-        references to `self` and properly GC the resources held
-        by the async LLM engine (e.g., the executors as well as
-        their resources).
-        """
+        """关闭后台循环并释放相关资源，便于 GC 与优雅退出。"""
         if self._background_loop_unshielded is not None:
             self._background_loop_unshielded.cancel()
             self._background_loop_unshielded = None
         self.background_loop = None
 
     async def engine_step(self, virtual_engine: int) -> bool:
-        """Kick the engine to process the waiting requests.
+        """驱动引擎处理等待队列中的请求，并将结果写入各自流中。
 
-        Returns True if there are in-progress requests."""
+        返回:
+            bool: 若仍有请求在进行中则返回 True，用于控制后台循环的后续迭代。
+        """
 
         new_requests, aborted_requests = (
             self._request_tracker.get_new_and_aborted_requests())
 
         for new_request in new_requests:
-            # Add the request into the vLLM engine's waiting queue.
+            # 将注册在 RequestTracker 中的新请求转交给底层 LLMEngine 排队
             try:
                 await self.engine.add_request_async(**new_request)
             except ValueError as e:
@@ -698,6 +713,7 @@ class AsyncLLMEngine(EngineClient):
                 )
 
         if aborted_requests:
+            # 有中止请求时需同步通知底层引擎，释放KV缓存/LoRA权重等资源
             await self._engine_abort(aborted_requests)
 
         request_outputs = await self.engine.step_async(virtual_engine)
@@ -716,6 +732,7 @@ class AsyncLLMEngine(EngineClient):
         return not all_finished
 
     def process_request_outputs(self, request_outputs) -> bool:
+        """将引擎返回的批量请求输出分发到各自的流，返回是否全部完成。"""
         # Put the outputs into the corresponding streams.
         all_finished = True
         for request_output in request_outputs:
@@ -726,12 +743,18 @@ class AsyncLLMEngine(EngineClient):
         return all_finished
 
     async def _engine_abort(self, request_ids: Iterable[str]):
+        """批量中止引擎中的请求（在后台循环中调用）。"""
         self.engine.abort_request(request_ids)
 
     @staticmethod
     async def run_engine_loop(engine_ref: ReferenceType):
-        """We use a weakref to the engine so that the running loop
-        doesn't prevent the engine being garbage collected."""
+        """后台循环主体。
+
+        设计点:
+            - 使用对 `AsyncLLMEngine` 的弱引用，避免循环存活阻止 GC；
+            - 空闲时主动停止远端执行循环以避免分布式同步阻塞；
+            - 通过超时保护（`ENGINE_ITERATION_TIMEOUT_S`）尽早暴露底层通信异常。
+        """
         engine: Optional[AsyncLLMEngine] = engine_ref()
         if not engine:
             return
@@ -761,15 +784,18 @@ class AsyncLLMEngine(EngineClient):
                 if not engine:
                     return
                 logger.debug("Got new requests!")
+                # 为每个虚拟引擎并行启动一次step任务，相当于轮询各流水段
                 requests_in_progress = [
                     asyncio.create_task(engine.engine_step(ve))
                     for ve in range(pipeline_parallel_size)
                 ]
+                # 使用并行Task跟踪每个虚拟引擎（流水段）的进行状态
                 has_requests_in_progress = [True] * pipeline_parallel_size
 
             # Abort if iteration takes too long due to unrecoverable errors
             # (eg. NCCL timeouts).
             try:
+                # 添加超时保护，防止底层NCCL等阻塞造成后台循环永远挂起
                 async with asyncio_timeout(ENGINE_ITERATION_TIMEOUT_S):
                     done, _ = await asyncio.wait(
                         requests_in_progress,
@@ -784,11 +810,13 @@ class AsyncLLMEngine(EngineClient):
                         has_unfinished_requests_for_virtual_engine(
                             virtual_engine))
                     if result or has_unfinished_requests:
+                        # 若任务仍有后续迭代，则立即补上新的step任务实现连续批处理
                         requests_in_progress[virtual_engine] = (
                             asyncio.create_task(
                                 engine.engine_step(virtual_engine)))
                         has_requests_in_progress[virtual_engine] = True
                     else:
+                        # 对应流水段暂时无活跃请求，可进入空闲等待
                         has_requests_in_progress[virtual_engine] = False
             except asyncio.TimeoutError as exc:
                 logger.error(
@@ -811,6 +839,7 @@ class AsyncLLMEngine(EngineClient):
     ) -> AsyncGenerator[Union[RequestOutput, PoolingRequestOutput], None]:
         if not self.is_running:
             if self.start_engine_loop:
+                # 惰性启动后台循环，避免无请求时占用事件循环
                 self.start_background_loop()
             else:
                 raise AsyncEngineDeadError(
@@ -837,6 +866,7 @@ class AsyncLLMEngine(EngineClient):
             tokenization_kwargs=tokenization_kwargs,
         )
 
+        # 返回绑定到该请求的异步生成器，用户侧可直接 `async for` 消费结果
         return stream.generator()
 
     async def generate(

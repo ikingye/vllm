@@ -1,111 +1,215 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import time
-from collections import Counter as collectionsCounter
-from collections import deque
-from contextlib import contextmanager
-from dataclasses import dataclass
-from functools import partial
+# LLM引擎模块：vLLM的核心推理引擎实现
+# 该模块实现了大语言模型的推理引擎，包括请求调度、模型执行、输出处理等功能
+
+import time  # 时间相关操作，用于性能统计和延迟测量
+from collections import Counter as collectionsCounter  # 计数器，用于统计各种指标
+from collections import deque  # 双端队列，用于高效的队列操作
+from contextlib import contextmanager  # 上下文管理器，用于资源管理
+from dataclasses import dataclass  # 数据类装饰器，用于创建简单的数据结构
+from functools import partial  # 偏函数，用于创建部分应用的函数
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Deque, Dict,
-                    Iterable, List, Literal, Mapping, NamedTuple, Optional)
-from typing import Sequence as GenericSequence
-from typing import Set, Type, Union, cast
+                    Iterable, List, Literal, Mapping, NamedTuple, Optional)  # 类型提示
+from typing import Sequence as GenericSequence  # 序列类型别名
+from typing import Set, Type, Union, cast  # 更多类型提示
 
-import torch
-from typing_extensions import TypeVar
+import torch  # PyTorch深度学习框架
+from typing_extensions import TypeVar  # 类型变量，用于泛型编程
 
-import vllm.envs as envs
-from vllm.config import (DecodingConfig, LoRAConfig, ModelConfig,
-                         ObservabilityConfig, ParallelConfig, SchedulerConfig,
-                         VllmConfig)
+import vllm.envs as envs  # vLLM环境配置
+# vLLM配置相关导入：各种配置类和参数
+from vllm.config import (DecodingConfig,  # 解码配置
+                         LoRAConfig,  # LoRA适配器配置
+                         ModelConfig,  # 模型配置
+                         ObservabilityConfig,  # 可观测性配置
+                         ParallelConfig,  # 并行配置
+                         SchedulerConfig,  # 调度器配置
+                         VllmConfig)  # 主配置类
+
+# 调度器相关导入：负责请求调度和序列管理
 from vllm.core.scheduler import ScheduledSequenceGroup, SchedulerOutputs
+
+# 引擎参数工具导入：用于创建和配置引擎
 from vllm.engine.arg_utils import EngineArgs
+
+# 指标和统计相关导入：用于性能监控和统计
 from vllm.engine.metrics_types import StatLoggerBase, Stats
+
+# 输出处理器相关导入：负责处理模型输出
 from vllm.engine.output_processor.interfaces import (
-    SequenceGroupOutputProcessor)
-from vllm.engine.output_processor.stop_checker import StopChecker
-from vllm.engine.output_processor.util import create_output_by_sequence_group
+    SequenceGroupOutputProcessor)  # 序列组输出处理器接口
+from vllm.engine.output_processor.stop_checker import StopChecker  # 停止条件检查器
+from vllm.engine.output_processor.util import create_output_by_sequence_group  # 输出创建工具
+
+# OpenAI兼容的logits处理器导入：用于处理logits偏差和禁止词
 from vllm.entrypoints.openai.logits_processors import (
     get_logits_processors as get_openai_logits_processors)
+
+# 执行器基类导入：分布式执行的基础接口
 from vllm.executor.executor_base import ExecutorBase
+
+# 输入处理相关导入：处理各种输入格式
 from vllm.inputs import ProcessorInputs, PromptType, SingletonInputs
-from vllm.inputs.parse import split_enc_dec_inputs
-from vllm.inputs.preprocess import InputPreprocessor
+from vllm.inputs.parse import split_enc_dec_inputs  # 编码器-解码器输入分离
+from vllm.inputs.preprocess import InputPreprocessor  # 输入预处理器
+
+# 日志系统导入
 from vllm.logger import init_logger
+
+# logits处理相关导入：用于处理禁止词等
 from vllm.logits_process import get_bad_words_logits_processors
+
+# LoRA适配器相关导入
 from vllm.lora.request import LoRARequest
+
+# 模型执行相关导入：采样器输出
 from vllm.model_executor.layers.sampler import SamplerOutput
+
+# 多模态相关导入：处理图像、音频等多模态输入
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.processing import EncDecMultiModalProcessor
+
+# 输出类型导入：各种输出格式
 from vllm.outputs import (PoolingRequestOutput, RequestOutput,
                           RequestOutputFactory)
+
+# 参数配置导入
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import RequestOutputKind, SamplingParams
+
+# 序列管理相关导入：管理生成序列的生命周期
 from vllm.sequence import (ExecuteModelRequest, ParallelSampleSequenceGroup,
                            PoolingSequenceGroupOutput, Sequence, SequenceGroup,
                            SequenceGroupBase, SequenceGroupMetadata,
                            SequenceGroupOutput, SequenceStatus)
+
+# 追踪和监控相关导入：用于分布式追踪
 from vllm.tracing import (SpanAttributes, SpanKind, extract_trace_context,
                           init_tracer)
+
+# 分词器相关导入：处理文本编码和解码
 from vllm.transformers_utils.detokenizer import Detokenizer
 from vllm.transformers_utils.tokenizer import AnyTokenizer
 from vllm.transformers_utils.tokenizer_group import (
     TokenizerGroup, init_tokenizer_from_configs)
+
+# 使用统计相关导入：收集使用情况数据
 from vllm.usage.usage_lib import (UsageContext, is_usage_stats_enabled,
                                   usage_message)
+
+# 工具函数导入：各种辅助功能
 from vllm.utils import Counter, Device, resolve_obj_by_qualname, weak_bind
 from vllm.version import __version__ as VLLM_VERSION
+
+# 工作进程相关导入：处理输入处理错误
 from vllm.worker.model_runner_base import InputProcessingError
 
+# 初始化日志记录器
 logger = init_logger(__name__)
+# 本地日志记录间隔（秒）：控制统计信息的记录频率
 _LOCAL_LOGGING_INTERVAL_SEC = 5
 
-_O = TypeVar("_O", RequestOutput, PoolingRequestOutput)
-_R = TypeVar("_R", default=Any)
+# 类型变量定义：用于泛型编程
+_O = TypeVar("_O", RequestOutput, PoolingRequestOutput)  # 输出类型变量
+_R = TypeVar("_R", default=Any)  # 通用返回类型变量
 
 
 @dataclass
 class SchedulerOutputState:
-    """Caches the scheduler outputs for a virtual engine. Used for Multi-Step"""
-    seq_group_metadata_list: Optional[List[SequenceGroupMetadata]] = None
-    scheduler_outputs: Optional[SchedulerOutputs] = None
-    allow_async_output_proc: bool = False
-    last_output: Optional[SamplerOutput] = None
+    """调度器输出状态缓存：用于虚拟引擎的多步调度优化
+
+    该类缓存调度器的输出状态，主要用于多步解码场景下的性能优化。
+    通过缓存调度结果，避免重复计算，提高调度效率。
+
+    属性:
+        seq_group_metadata_list: 序列组元数据列表，包含序列的调度信息
+        scheduler_outputs: 调度器输出，包含调度决策和资源分配信息
+        allow_async_output_proc: 是否允许异步输出处理，用于性能优化
+        last_output: 上一次的采样器输出，用于多步解码的状态传递
+    """
+    seq_group_metadata_list: Optional[List[SequenceGroupMetadata]] = None  # 序列组元数据列表
+    scheduler_outputs: Optional[SchedulerOutputs] = None  # 调度器输出
+    allow_async_output_proc: bool = False  # 异步输出处理标志
+    last_output: Optional[SamplerOutput] = None  # 上一次的采样器输出
 
 
 class OutputData(NamedTuple):
-    outputs: List[SamplerOutput]
-    seq_group_metadata_list: List[SequenceGroupMetadata]
-    scheduler_outputs: SchedulerOutputs
-    is_async: bool
-    is_last_step: bool
-    # Indicates if this output is from the first step of the
-    # multi-step. When multi-step is disabled, this is always
-    # set to True.
-    # is_first_step_output is invalid when `outputs` has
-    # outputs from multiple steps.
-    is_first_step_output: Optional[bool]
-    skip: List[int]
+    """输出数据容器：封装模型执行产生的各种输出数据
+
+    该类用于封装一次模型执行产生的所有相关数据，包括采样输出、
+    序列元数据、调度器输出等信息。主要用于异步输出处理和
+    多步解码场景下的数据传递。
+
+    属性:
+        outputs: 采样器输出列表，包含每个序列的采样结果
+        seq_group_metadata_list: 序列组元数据列表，包含序列的调度信息
+        scheduler_outputs: 调度器输出，包含调度决策和资源分配信息
+        is_async: 是否为异步输出处理模式
+        is_last_step: 是否为多步解码的最后一步
+        is_first_step_output: 是否为多步解码的第一步输出
+        skip: 需要跳过的序列索引列表
+    """
+    outputs: List[SamplerOutput]  # 采样器输出列表
+    seq_group_metadata_list: List[SequenceGroupMetadata]  # 序列组元数据列表
+    scheduler_outputs: SchedulerOutputs  # 调度器输出
+    is_async: bool  # 异步处理标志
+    is_last_step: bool  # 最后一步标志
+    # 指示此输出是否来自多步解码的第一步
+    # 当多步解码被禁用时，此值始终为True
+    # 当`outputs`包含来自多个步骤的输出时，is_first_step_output无效
+    is_first_step_output: Optional[bool]  # 第一步输出标志
+    skip: List[int]  # 跳过的序列索引列表
 
 
 class SchedulerContext:
+    """调度器上下文：管理调度过程中的状态和数据流
+
+    该类管理调度器执行过程中的上下文信息，包括输出队列、
+    请求输出列表、序列元数据等。主要用于协调调度器、
+    模型执行器和输出处理器之间的数据流。
+
+    属性:
+        output_queue: 输出数据队列，存储待处理的输出数据
+        request_outputs: 请求输出列表，存储已完成的请求输出
+        seq_group_metadata_list: 序列组元数据列表
+        scheduler_outputs: 调度器输出
+        multi_step_stream_outputs: 多步流式输出标志
+    """
 
     def __init__(self, multi_step_stream_outputs: bool = False):
-        self.output_queue: Deque[OutputData] = deque()
-        self.request_outputs: List[Union[RequestOutput,
-                                         PoolingRequestOutput]] = []
-        self.seq_group_metadata_list: Optional[
-            List[SequenceGroupMetadata]] = None
-        self.scheduler_outputs: Optional[SchedulerOutputs] = None
+        """初始化调度器上下文
 
-        self.multi_step_stream_outputs: bool = multi_step_stream_outputs
+        参数:
+            multi_step_stream_outputs: 是否启用多步流式输出
+        """
+        self.output_queue: Deque[OutputData] = deque()  # 输出数据队列
+        self.request_outputs: List[Union[RequestOutput,
+                                         PoolingRequestOutput]] = []  # 请求输出列表
+        self.seq_group_metadata_list: Optional[
+            List[SequenceGroupMetadata]] = None  # 序列组元数据列表
+        self.scheduler_outputs: Optional[SchedulerOutputs] = None  # 调度器输出
+
+        self.multi_step_stream_outputs: bool = multi_step_stream_outputs  # 多步流式输出标志
 
     def append_output(self, outputs: List[SamplerOutput],
                       seq_group_metadata_list: List[SequenceGroupMetadata],
                       scheduler_outputs: SchedulerOutputs, is_async: bool,
                       is_last_step: bool,
                       is_first_step_output: Optional[bool]):
+        """添加输出数据到队列
+
+        将模型执行产生的输出数据添加到输出队列中，供后续处理使用。
+
+        参数:
+            outputs: 采样器输出列表
+            seq_group_metadata_list: 序列组元数据列表
+            scheduler_outputs: 调度器输出
+            is_async: 是否为异步处理
+            is_last_step: 是否为最后一步
+            is_first_step_output: 是否为第一步输出
+        """
         self.output_queue.append(
             OutputData(outputs=outputs,
                        seq_group_metadata_list=seq_group_metadata_list,
@@ -113,31 +217,27 @@ class SchedulerContext:
                        is_async=is_async,
                        is_last_step=is_last_step,
                        is_first_step_output=is_first_step_output,
-                       skip=[]))
+                       skip=[]))  # 初始化跳过列表为空
 
 
 class LLMEngine:
-    """An LLM engine that receives requests and generates texts.
+    """一个接收请求并生成文本的LLM引擎。
 
-    This is the main class for the vLLM engine. It receives requests
-    from clients and generates texts from the LLM. It includes a tokenizer, a
-    language model (possibly distributed across multiple GPUs), and GPU memory
-    space allocated for intermediate states (aka KV cache). This class utilizes
-    iteration-level scheduling and efficient memory management to maximize the
-    serving throughput.
+    这是vLLM引擎的主类。它接收来自客户端的请求，并从LLM生成文本。
+    它包含一个分词器、一个语言模型（可能分布在多个GPU上）以及为中间状态（即KV缓存）
+    分配的GPU内存空间。该类利用迭代级调度和高效的内存管理来最大化服务吞吐量。
 
-    The [`LLM`][vllm.LLM] class wraps this class for offline batched inference
-    and the [`AsyncLLMEngine`][vllm.engine.async_llm_engine.AsyncLLMEngine]
-    class wraps this class for online serving.
+    [`LLM`][vllm.LLM]类包装了该类以进行离线批量推理，而
+    [`AsyncLLMEngine`][vllm.engine.async_llm_engine.AsyncLLMEngine]类
+    包装了该类以进行在线服务。
 
-    The config arguments are derived from [`EngineArgs`][vllm.EngineArgs].
+    配置参数来自[`EngineArgs`][vllm.EngineArgs]。
 
-    Args:
-        vllm_config: The configuration for initializing and running vLLM.
-        executor_class: The model executor class for managing distributed
-            execution.
-        log_stats: Whether to log statistics.
-        usage_context: Specified entry point, used for usage info collection.
+    参数:
+        vllm_config: 用于初始化和运行vLLM的配置。
+        executor_class: 用于管理分布式执行的模型执行器类。
+        log_stats: 是否记录统计信息。
+        usage_context: 指定的入口点，用于使用信息收集。
     """
 
     DO_VALIDATE_OUTPUT: ClassVar[bool] = False
@@ -158,6 +258,23 @@ class LLMEngine:
         output: object,
         output_type: Type[_O],
     ) -> _O:
+        """验证单个输出对象的类型并在启用校验时抛出类型错误。
+
+        设计原因:
+        - 在开发或调试场景下，有时需要强制校验输出类型以避免类型不匹配导致的隐性错误。
+        - 为了避免在生产路径上引入额外开销，类型验证通过类变量 `DO_VALIDATE_OUTPUT` 受控，
+          仅在上下文管理器 `enable_output_validation()` 打开时或类型检查期 (TYPE_CHECKING) 生效。
+
+        参数:
+            output: 需要被校验的对象。
+            output_type: 期望的类型 (例如 `RequestOutput` 或 `PoolingRequestOutput`)。
+
+        返回:
+            原样返回 `output`，但在类型被静态断言后以精确类型 `_O` 呈现，便于类型推断。
+
+        异常:
+            TypeError: 当启用校验且 `output` 不是期望类型时抛出。
+        """
         do_validate = cls.DO_VALIDATE_OUTPUT
 
         if ((TYPE_CHECKING or do_validate)
@@ -173,6 +290,23 @@ class LLMEngine:
         outputs: GenericSequence[object],
         output_type: Type[_O],
     ) -> List[_O]:
+        """批量验证输出对象序列的类型，并返回具备精确类型的列表。
+
+        设计原因:
+        - 与 `validate_output` 一致，通过开关控制在运行期是否进行动态类型验证，
+          以兼顾开发体验与性能需求。
+        - 若启用类型验证，将逐一检查并在发现类型不匹配时尽早失败，便于定位问题。
+
+        参数:
+            outputs: 待验证的输出序列 (通常为若干 `RequestOutput` 或 `PoolingRequestOutput`)。
+            output_type: 期望的输出元素类型。
+
+        返回:
+            List[_O]: 具有精确类型标注的输出列表。如果未启用验证，直接复用输入列表以避免拷贝。
+
+        异常:
+            TypeError: 当启用校验且序列中存在非期望类型的元素时抛出。
+        """
         do_validate = cls.DO_VALIDATE_OUTPUT
 
         outputs_: List[_O]
@@ -201,6 +335,30 @@ class LLMEngine:
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
         use_cached_outputs: bool = False,
     ) -> None:
+        """初始化 LLMEngine：创建和配置大语言模型推理引擎
+
+        这是vLLM引擎的核心初始化方法，负责创建和配置所有必要的组件，
+        包括模型执行器、调度器、分词器、统计系统等。
+
+        初始化流程:
+            1. 配置解析：将VllmConfig拆分为各个子配置
+            2. 组件创建：创建分词器、执行器、调度器等核心组件
+            3. 缓存初始化：如果启用KV Cache，探测并初始化缓存
+            4. 统计系统：配置性能监控和统计日志
+            5. 追踪系统：配置分布式追踪（如果启用）
+
+        参数:
+            vllm_config: 引擎运行所需的全部配置集合，包含模型、缓存、并行等配置
+            executor_class: 模型执行器类型，支持Ray、多进程、单进程多设备等实现
+            log_stats: 是否开启统计日志记录，用于性能监控
+            usage_context: 用途上下文，影响使用信息上报和统计
+            stat_loggers: 自定义统计日志器集合，可选
+            mm_registry: 多模态注册表，用于构建输入预处理器
+            use_cached_outputs: 是否复用输出缓存以减少重复构造，提高性能
+
+        异常:
+            ValueError: 当VLLM_USE_V1环境变量设置不正确时抛出
+        """
         if envs.VLLM_USE_V1:
             raise ValueError(
                 "Using V0 LLMEngine, but envs.VLLM_USE_V1=True. "
@@ -249,10 +407,12 @@ class LLMEngine:
                                      "make sure skip_tokenizer_init is False")
             return tokenizer_group.get_lora_tokenizer(sequence.lora_request)
 
+        # 自增计数器：为每个新序列分配唯一ID，支持并行采样分叉
         self.seq_counter = Counter()
         self.generation_config_fields = (
             self.model_config.try_get_generation_config())
 
+        # 请求预处理器：统一完成分词、多模态编码、prompt检查等工作
         self.input_preprocessor = InputPreprocessor(self.model_config,
                                                     self.tokenizer,
                                                     mm_registry)
@@ -297,11 +457,13 @@ class LLMEngine:
                     self.parallel_config.disable_custom_all_reduce,
                 })
 
+        # 缓存最近一次调度结果（按虚拟引擎拆分），用于多轮解码重用上下文
         self.cached_scheduler_outputs = [
             SchedulerOutputState()
             for _ in range(self.parallel_config.pipeline_parallel_size)
         ]
 
+        # 每个虚拟引擎维护自己的调度上下文，便于异步输出和多步调度
         self.scheduler_contexts = [
             SchedulerContext(multi_step_stream_outputs=self.scheduler_config.
                              multi_step_stream_outputs)
@@ -331,6 +493,7 @@ class LLMEngine:
                 self.vllm_config.scheduler_config.scheduler_cls)
         else:
             Scheduler = self.vllm_config.scheduler_config.scheduler_cls
+        # 为每个虚拟引擎实例化调度器，负责请求排队、抢占、块分配等核心逻辑
         self.scheduler = [
             Scheduler(
                 self.scheduler_config, self.cache_config, self.lora_config,
@@ -601,6 +764,7 @@ class LLMEngine:
                 "Either SamplingParams or PoolingParams must be provided.")
 
         # Add the sequence group to the scheduler with least unfinished seqs.
+        # 简单负载均衡：选择未完成序列最少的调度器实例
         costs = [
             scheduler.get_num_unfinished_seq_groups()
             for scheduler in self.scheduler
@@ -624,50 +788,45 @@ class LLMEngine:
         trace_headers: Optional[Mapping[str, str]] = None,
         priority: int = 0,
     ) -> None:
-        """Add a request to the engine's request pool.
+        """添加一个请求到引擎的请求池中。
 
-        The request is added to the request pool and will be processed by the
-        scheduler as `engine.step()` is called. The exact scheduling policy is
-        determined by the scheduler.
+        请求被添加到请求池后，当调用`engine.step()`时将由调度器处理。
+        具体的调度策略由调度器决定。
 
-        Args:
-            request_id: The unique ID of the request.
-            prompt: The prompt to the LLM. See
-                [PromptType][vllm.inputs.PromptType]
-                for more details about the format of each input.
-            params: Parameters for sampling or pooling.
-                [SamplingParams][vllm.SamplingParams] for text generation.
-                [PoolingParams][vllm.PoolingParams] for pooling.
-            arrival_time: The arrival time of the request. If None, we use
-                the current monotonic time.
-            lora_request: The LoRA request to add.
-            trace_headers: OpenTelemetry trace headers.
-            priority: The priority of the request.
-                Only applicable with priority scheduling.
+        参数:
+            request_id: 请求的唯一标识符。
+            prompt: 输入给LLM的提示文本。可以是字符串、整数列表或字典格式。
+                更多详情请参考[PromptType][vllm.inputs.PromptType]。
+            params: 采样或池化参数。
+                对于文本生成，使用[SamplingParams][vllm.SamplingParams]。
+                对于池化操作，使用[PoolingParams][vllm.PoolingParams]。
+            arrival_time: 请求到达时间。如果为None，则使用当前单调时间。
+            lora_request: 要添加的LoRA适配器请求。
+            trace_headers: OpenTelemetry跟踪头信息。
+            priority: 请求的优先级。仅在启用优先级调度时适用。
+            tokenization_kwargs: 分词参数，可选。
 
-        Details:
-            - Set arrival_time to the current time if it is None.
-            - Set prompt_token_ids to the encoded prompt if it is None.
-            - Create `n` number of [Sequence][vllm.Sequence] objects.
-            - Create a [SequenceGroup][vllm.SequenceGroup] object
-              from the list of [Sequence][vllm.Sequence].
-            - Add the [SequenceGroup][vllm.SequenceGroup] object to the
-              scheduler.
+        实现细节:
+            1. 如果arrival_time为None，则设置为当前时间。
+            2. 如果prompt_token_ids为None，则对提示文本进行编码。
+            3. 创建`n`个[Sequence][vllm.Sequence]对象。
+            4. 从[Sequence][vllm.Sequence]列表创建[SequenceGroup][vllm.SequenceGroup]对象。
+            5. 将[SequenceGroup][vllm.SequenceGroup]对象添加到调度器。
 
-        Example:
-            >>> # initialize engine
+        示例:
+            >>> # 初始化引擎
             >>> engine = LLMEngine.from_engine_args(engine_args)
-            >>> # set request arguments
-            >>> example_prompt = "Who is the president of the United States?"
+            >>> # 设置请求参数
+            >>> example_prompt = "谁是美国的总统？"
             >>> sampling_params = SamplingParams(temperature=0.0)
             >>> request_id = 0
             >>>
-            >>> # add the request to the engine
+            >>> # 将请求添加到引擎
             >>> engine.add_request(
             >>>    str(request_id),
             >>>    example_prompt,
             >>>    SamplingParams(temperature=0.0))
-            >>> # continue the request processing
+            >>> # 继续处理请求
             >>> ...
         """
         if not isinstance(request_id, str):
@@ -697,6 +856,7 @@ class LLMEngine:
             seq_len = prompt["prompt_embeds"].shape[0]
             prompt["prompt_token_ids"] = [0] * seq_len
 
+        # 统一执行分词、padding、多模态校验等预处理，将prompt转换为Sequence所需格式
         processed_inputs = self.input_preprocessor.preprocess(
             prompt,
             tokenization_kwargs=tokenization_kwargs,
@@ -724,39 +884,74 @@ class LLMEngine:
         encoder_seq: Optional[Sequence] = None,
         priority: int = 0,
     ) -> SequenceGroup:
-        """Creates a SequenceGroup with SamplingParams."""
+        """创建一个带有采样参数的序列组。
+
+        该方法负责创建一个新的序列组，该序列组包含一个初始序列，并配置了采样参数。
+        序列组是vLLM中管理从同一个提示生成的所有序列的容器。
+
+        参数:
+            request_id: 请求的唯一标识符
+            seq: 初始序列对象，包含提示文本和token ID
+            sampling_params: 采样参数，控制文本生成的行为
+            arrival_time: 请求到达时间，用于调度
+            lora_request: 可选的LoRA适配器请求
+            trace_headers: 可选的OpenTelemetry跟踪头
+            encoder_seq: 编码器序列（用于编码器-解码器模型）
+            priority: 请求优先级
+
+        返回:
+            SequenceGroup: 新创建的序列组
+
+        异常:
+            ValueError: 如果请求的logprobs数量超过最大允许值
+
+        实现细节:
+            1. 验证请求的logprobs数量是否在允许范围内
+            2. 构建logits处理器
+            3. 创建采样参数的防御性副本
+            4. 从生成配置更新采样参数
+            5. 创建并返回序列组
+        """
+        # 获取模型配置中允许的最大logprobs数量
         max_logprobs = self.get_model_config().max_logprobs
+        # 验证请求的logprobs数量是否在允许范围内
         if (sampling_params.logprobs
                 and sampling_params.logprobs > max_logprobs) or (
                     sampling_params.prompt_logprobs
                     and sampling_params.prompt_logprobs > max_logprobs):
-            raise ValueError(f"Cannot request more than "
-                             f"{max_logprobs} logprobs.")
+            raise ValueError(f"请求的logprobs数量不能超过{max_logprobs}。")
 
+        # 构建logits处理器，用于在采样前修改logits
         sampling_params = self._build_logits_processors(
             sampling_params, lora_request)
 
-        # Defensive copy of SamplingParams, which are used by the sampler,
-        # this doesn't deep-copy LogitsProcessor objects
+        # 创建采样参数的防御性副本
+        # 注意：这不会深度复制LogitsProcessor对象
         sampling_params = sampling_params.clone()
 
+        # 从生成配置更新采样参数
         sampling_params.update_from_generation_config(
             self.generation_config_fields, seq.eos_token_id)
 
-        # Create the sequence group.
+        # 创建序列组
+        # 对于推测性解码，设置draft_size为推测token数量加1
         draft_size = 1
         if self.vllm_config.speculative_config is not None:
             draft_size = \
                 self.vllm_config.speculative_config.num_speculative_tokens + 1
-        seq_group = SequenceGroup(request_id=request_id,
-                                  seqs=[seq],
-                                  arrival_time=arrival_time,
-                                  sampling_params=sampling_params,
-                                  lora_request=lora_request,
-                                  trace_headers=trace_headers,
-                                  encoder_seq=encoder_seq,
-                                  priority=priority,
-                                  draft_size=draft_size)
+
+        # 创建并返回序列组
+        seq_group = SequenceGroup(
+            request_id=request_id,
+            seqs=[seq],  # 初始序列
+            arrival_time=arrival_time,
+            sampling_params=sampling_params,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            encoder_seq=encoder_seq,
+            priority=priority,
+            draft_size=draft_size  # 用于推测性解码
+        )
 
         return seq_group
 
@@ -910,11 +1105,27 @@ class LLMEngine:
     def _process_model_outputs(self,
                                ctx: SchedulerContext,
                                request_id: Optional[str] = None) -> None:
-        """Apply the model output to the sequences in the scheduled seq groups
-        and return responses.
+        """处理模型输出并应用到已调度的序列组，按需生成请求级输出。
 
-        ctx: The virtual engine context to work on
-        request_id: If provided, then only this request is going to be processed
+        设计原因:
+            - 将模型执行阶段与输出后处理（包括采样、日志概率、时间统计更新等）解耦，
+              便于在异步/同步两种模式下复用逻辑并降低主循环复杂度。
+            - 支持 `request_id` 粒度的增量处理，以在异步模式下对单个请求进行快速回调与排空。
+
+        参数:
+            ctx: 虚拟引擎上下文，承载调度结果缓存、输出队列与累积的请求输出。
+            request_id: 若提供，则仅处理该请求对应的序列组（常用于异步回调时的按需处理）。
+
+        行为概览:
+            1. 从 `ctx.output_queue` 取出待处理输出（异步场景下该队列由执行器回调填充）。
+            2. 将输出重排为按序列组聚合的结构，便于逐组更新状态与采样。
+            3. 非异步模式下，更新序列的已计算 token 计数，用于准确的吞吐与步进控制。
+            4. 对于 pooling/生成 两类 runner，分别走聚合或采样处理路径。
+            5. 对在本轮完成的序列组，构造 `RequestOutput` 并写入 `ctx.request_outputs`。
+            6. 若仅处理单请求，则标记跳过下轮重复处理并触发回调（若存在）。
+
+        返回:
+            None。本方法通过修改 `ctx.request_outputs` 来回传结果。
         """
 
         now = time.time()
@@ -924,6 +1135,7 @@ class LLMEngine:
 
         # Get pending async postprocessor
         if request_id:
+            # 单请求模式下仅窥视队头，保持队列顺序不被破坏
             # When we process only one request, no pop is required
             # (since later we will process all of the rest)
             (outputs, seq_group_metadata_list, scheduler_outputs, is_async,
@@ -969,7 +1181,7 @@ class LLMEngine:
 
         # Determine the requests we need to operate on
         if request_id:
-            indices = []
+            indices = []  # 仅挑选指定请求的索引，支持异步按需回调
             for i, seq_group_meta in enumerate(seq_group_metadata_list):
                 if seq_group_meta.request_id == request_id:
                     assert i not in skip  # Cannot be called twice
@@ -1032,10 +1244,12 @@ class LLMEngine:
                                 o.model_execute_time)
 
             if self.model_config.runner_type == "pooling":
+                # 池化Runner直接聚合embedding结果
                 self._process_sequence_group_outputs(seq_group, output)
             else:
                 self.output_processor.process_prompt_logprob(seq_group, output)
                 if seq_group_meta.do_sample:
+                    # 对生成类任务执行采样&停止符判断
                     self.output_processor.process_outputs(
                         seq_group, output, is_async)
 
@@ -1152,6 +1366,7 @@ class LLMEngine:
         """
         for seq_group_metadata, sequence_group_outputs, scheduled_seq_group in \
             zip(seq_group_metadata_list, output, scheduled_seq_groups):
+            # 按序列组同步追加新token，使异步推理也能保持状态一致
             seq_group = scheduled_seq_group.seq_group
 
             if seq_group.is_finished():
@@ -1176,6 +1391,7 @@ class LLMEngine:
 
                 assert len(seq_group.seqs) == 1
                 seq = seq_group.seqs[0]
+                # 仅支持单序列异步追加，确保虚拟引擎不需处理束搜索副本
 
                 if self.scheduler_config.is_multi_step:
                     is_prefill_append = seq.data.get_num_uncomputed_tokens(
@@ -1185,60 +1401,81 @@ class LLMEngine:
                     if not is_prefill_append:
                         seq_group.update_num_computed_tokens(1)
                 else:
+                    # 解码模式下直接将单token结果写入主序列
                     seq.append_token_id(sample.output_token, sample.logprobs,
                                         sample.output_embed)
 
     def step(self) -> List[Union[RequestOutput, PoolingRequestOutput]]:
-        """Performs one decoding iteration and returns newly generated results.
+        """执行一次解码迭代并返回新生成的结果：vLLM引擎的核心执行方法
 
-        <figure markdown="span">
-        ![Overview of the step function](https://i.imgur.com/sv2HssD.png)
-        <figcaption>Overview of the step function</figcaption>
-        </figure>
+        这是vLLM引擎的核心方法，负责执行一次完整的推理迭代，包括调度、
+        执行和输出处理三个阶段。该方法实现了高效的批处理和内存管理，
+        支持连续批处理、PagedAttention等优化技术。
 
-        Details:
-        - Step 1: Schedules the sequences to be executed in the next
-            iteration and the token blocks to be swapped in/out/copy.
+        执行流程详解:
 
-            - Depending on the scheduling policy,
-                sequences may be `preempted/reordered`.
-            - A Sequence Group (SG) refer to a group of sequences
-                that are generated from the same prompt.
+        1. 调度阶段 (Scheduling Phase):
+           - 调用调度器选择要在下一次迭代中执行的序列组
+           - 确定需要交换/复制/移出的KV缓存块，优化内存使用
+           - 根据调度策略（FCFS、优先级等）对序列进行排序和调度
+           - 序列组(Sequence Group)是指从同一个提示生成的一组序列
+           - 支持序列抢占和重新排序，提高资源利用率
 
-        - Step 2: Calls the distributed executor to execute the model.
-        - Step 3: Processes the model output. This mainly includes:
+        2. 执行阶段 (Execution Phase):
+           - 构建ExecuteModelRequest，包含所有必要的执行信息
+           - 调用分布式执行器执行模型前向推理
+           - 支持张量并行、流水线并行等分布式执行模式
+           - 处理多模态输入和LoRA适配器
 
-            - Decodes the relevant outputs.
-            - Updates the scheduled sequence groups with model outputs
-                based on its `sampling parameters` (`use_beam_search` or not).
-            - Frees the finished sequence groups.
+        3. 输出处理阶段 (Output Processing Phase):
+           - 处理模型输出，包括采样、logits处理等
+           - 根据采样参数更新序列状态和生成新token
+           - 检查停止条件（EOS token、最大长度等）
+           - 释放已完成的序列组，回收内存资源
+           - 生成RequestOutput对象，包含完整的生成结果
 
-        - Finally, it creates and returns the newly generated results.
+        4. 统计和监控:
+           - 记录性能指标（延迟、吞吐量等）
+           - 更新缓存使用情况和调度统计
+           - 生成分布式追踪信息（如果启用）
 
-        Example:
-        ```
-        # Please see the example/ folder for more detailed examples.
+        返回:
+            List[Union[RequestOutput, PoolingRequestOutput]]: 新生成的请求输出列表
+                - RequestOutput: 文本生成任务的输出
+                - PoolingRequestOutput: 嵌入/分类任务的输出
 
-        # initialize engine and request arguments
+        异常:
+            NotImplementedError: 当使用流水线并行时抛出（仅支持AsyncLLMEngine）
+            InputProcessingError: 当输入处理失败时抛出
+
+        性能优化:
+            - 连续批处理：动态调整批次大小，提高GPU利用率
+            - PagedAttention：高效管理KV缓存，减少内存碎片
+            - 异步输出处理：降低主循环阻塞，提高并发性能
+            - 多步解码：减少调度开销，提高小批次性能
+
+        示例:
+        ```python
+        # 基本使用示例
         engine = LLMEngine.from_engine_args(engine_args)
-        example_inputs = [(0, "What is LLM?",
-        SamplingParams(temperature=0.0))]
 
-        # Start the engine with an event loop
-        while True:
-            if example_inputs:
-                req_id, prompt, sampling_params = example_inputs.pop(0)
-                engine.add_request(str(req_id),prompt,sampling_params)
+        # 添加请求
+        engine.add_request("req_1", "什么是LLM？", SamplingParams(temperature=0.0))
+        engine.add_request("req_2", "解释深度学习", SamplingParams(temperature=0.7))
 
-            # continue the request processing
+        # 执行推理循环
+        while engine.has_unfinished_requests():
             request_outputs = engine.step()
-            for request_output in request_outputs:
-                if request_output.finished:
-                    # return or show the request output
-
-            if not (engine.has_unfinished_requests() or example_inputs):
-                break
+            for output in request_outputs:
+                if output.finished:
+                    print(f"请求 {output.request_id} 完成:")
+                    print(f"生成文本: {output.outputs[0].text}")
         ```
+
+        注意事项:
+            - 该方法不是线程安全的，应在单线程环境中调用
+            - 对于流水线并行，请使用AsyncLLMEngine
+            - 建议在循环中调用，直到所有请求完成
         """
         if self.parallel_config.pipeline_parallel_size > 1:
             raise NotImplementedError(
@@ -1251,14 +1488,18 @@ class LLMEngine:
 
         # These are cached outputs from previous iterations. None if on first
         # iteration
+        # 多步解码会在虚拟引擎级别缓存上轮调度结果，避免频繁重调度
+        # cached_outputs 在多步模式下保存上一迭代的调度结果，避免重复调度
         cached_outputs = self.cached_scheduler_outputs[virtual_engine]
         seq_group_metadata_list = cached_outputs.seq_group_metadata_list
         scheduler_outputs = cached_outputs.scheduler_outputs
         allow_async_output_proc = cached_outputs.allow_async_output_proc
 
+        # 每个虚拟引擎都有独立的调度上下文，缓存输出队列与中间状态
         ctx = self.scheduler_contexts[virtual_engine]
 
         # Clear outputs for each new scheduler iteration
+        # 新一轮迭代前清空上一轮累计的请求输出
         ctx.request_outputs.clear()
 
         # Skip the scheduler if there are any remaining steps in the seq groups.
@@ -1269,7 +1510,7 @@ class LLMEngine:
         if not self._has_remaining_steps(
                 seq_group_metadata_list
         ) and not self._skip_scheduling_next_step:
-            # Schedule iteration
+            # 无需复用旧批次时，触发新一轮调度
             (seq_group_metadata_list, scheduler_outputs,
              allow_async_output_proc
              ) = self.scheduler[virtual_engine].schedule()
@@ -1279,6 +1520,7 @@ class LLMEngine:
 
             finished_requests_ids = self.scheduler[
                 virtual_engine].get_and_reset_finished_requests_ids()
+            # 调度器完成队列回收后返回已终止的请求ID，用于清理全局映射
             # When n>1, elements in self.seq_id_to_seq_group should be deleted
             # here, otherwise memory leaks.
             for finished_request_id in finished_requests_ids:
@@ -1302,6 +1544,7 @@ class LLMEngine:
         assert seq_group_metadata_list is not None
         assert scheduler_outputs is not None
 
+        # 调度结果非空才需要发起一次模型前向
         if not scheduler_outputs.is_empty():
 
             # Check if we have a cached last_output from the previous iteration.
@@ -1311,6 +1554,7 @@ class LLMEngine:
             last_sampled_token_ids = \
                 self._get_last_sampled_token_ids(virtual_engine)
 
+            # 构造执行请求，封装所有需要同步到worker的数据与调度决策
             execute_model_req = ExecuteModelRequest(
                 seq_group_metadata_list=seq_group_metadata_list,
                 blocks_to_swap_in=scheduler_outputs.blocks_to_swap_in,
@@ -1324,6 +1568,7 @@ class LLMEngine:
                 last_sampled_token_ids=last_sampled_token_ids)
 
             if allow_async_output_proc:
+                # 异步模式下传入回调，让worker在完成后直接入队输出
                 execute_model_req.async_callback = self.async_callbacks[
                     virtual_engine]
 
@@ -1348,6 +1593,7 @@ class LLMEngine:
             # We need to do this here so that last step's sampled_token_ids can
             # be passed to the next iteration for PP.
             if self.scheduler_config.is_multi_step:
+                # 保存最新一次模型输出，供下轮在流水线并行下复用采样token
                 self._update_cached_scheduler_output(virtual_engine, outputs)
         else:
             # Nothing scheduled => If there is pending async postprocessor,
@@ -1432,16 +1678,19 @@ class LLMEngine:
         self.abort_request(request_id)
         for i, metadata in enumerate(seq_group_metadata_list):
             if metadata.request_id == request_id:
+                # 从调度元数据中剔除失败的请求，避免下一轮继续发送
                 del seq_group_metadata_list[i]
                 break
         for i, group in enumerate(scheduler_outputs.scheduled_seq_groups):
             if group.seq_group.request_id == request_id:
+                # 同步移除调度结果中的对应序列组
                 del scheduler_outputs.scheduled_seq_groups[i]
                 break
 
         # If there are still other sequence groups left in the schedule, cache
         # them and flag the engine to reuse the schedule.
         if len(seq_group_metadata_list) > 0:
+            # 标记下一轮直接复用缓存调度结果，避免重新排队
             self._skip_scheduling_next_step = True
             # Reuse multi-step caching logic
             self._cache_scheduler_outputs_for_multi_step(
@@ -1465,6 +1714,7 @@ class LLMEngine:
                 seq_group.state.remaining_steps != ref_remaining_steps
                 for seq_group in seq_group_metadata_list[1:]
         ]):
+            # 多步模式要求同一批次的剩余步数一致，否则视为逻辑错误
             raise AssertionError("All running sequence groups should "
                                  "have the same remaining steps.")
 
@@ -1477,6 +1727,7 @@ class LLMEngine:
             allow_async_output_proc: bool) -> None:
         co = self.cached_scheduler_outputs[virtual_engine]
 
+        # 缓存调度结果供下一轮沿用，避免重复调度/重建批次
         co.seq_group_metadata_list = seq_group_metadata_list
         co.scheduler_outputs = scheduler_outputs
         co.allow_async_output_proc = allow_async_output_proc
@@ -1492,6 +1743,7 @@ class LLMEngine:
             assert last_output.sampled_token_ids_cpu is not None
             assert last_output.sampled_token_ids is None
             assert last_output.sampled_token_probs is None
+            # 保存末段流水线采样结果，供下一迭代各rank复用采样token
             self.cached_scheduler_outputs[
                 virtual_engine].last_output = last_output
 
@@ -1503,6 +1755,7 @@ class LLMEngine:
                 and self.parallel_config.pipeline_parallel_size > 1
                 and cached_last_output is not None
                 and cached_last_output.sampled_token_ids_cpu is not None):
+            # 仅在流水线并行+多步场景下需要回传上一次采样的token
             return cached_last_output.sampled_token_ids_cpu
         return None
 

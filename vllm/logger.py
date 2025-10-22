@@ -1,29 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Logging configuration for vLLM."""
-import datetime
-import json
-import logging
-import os
-import sys
-from collections.abc import Hashable
-from functools import lru_cache, partial
-from logging import Logger
-from logging.config import dictConfig
-from os import path
-from types import MethodType
-from typing import Any, Optional, cast
+"""vLLM的日志配置模块：提供统一的日志记录功能
 
-import vllm.envs as envs
+该模块负责配置和管理vLLM的日志系统，包括日志格式、级别、
+输出目标等，确保整个系统的日志记录一致性和可配置性。
+"""
+import datetime  # 日期时间处理
+import json  # JSON序列化
+import logging  # Python标准日志模块
+import os  # 操作系统接口
+import sys  # 系统相关参数和函数
+from collections.abc import Hashable  # 可哈希对象接口
+from functools import lru_cache, partial  # 函数工具
+from logging import Logger  # 日志记录器
+from logging.config import dictConfig  # 字典配置日志
+from os import path  # 路径操作
+from types import MethodType  # 方法类型
+from typing import Any, Optional, cast  # 类型提示
 
-VLLM_CONFIGURE_LOGGING = envs.VLLM_CONFIGURE_LOGGING
-VLLM_LOGGING_CONFIG_PATH = envs.VLLM_LOGGING_CONFIG_PATH
-VLLM_LOGGING_LEVEL = envs.VLLM_LOGGING_LEVEL
-VLLM_LOGGING_PREFIX = envs.VLLM_LOGGING_PREFIX
+import vllm.envs as envs  # vLLM环境配置
 
+# 从环境变量获取日志配置参数
+VLLM_CONFIGURE_LOGGING = envs.VLLM_CONFIGURE_LOGGING  # 是否配置日志
+VLLM_LOGGING_CONFIG_PATH = envs.VLLM_LOGGING_CONFIG_PATH  # 日志配置文件路径
+VLLM_LOGGING_LEVEL = envs.VLLM_LOGGING_LEVEL  # 日志级别
+VLLM_LOGGING_PREFIX = envs.VLLM_LOGGING_PREFIX  # 日志前缀
+
+# 日志格式配置
 _FORMAT = (f"{VLLM_LOGGING_PREFIX}%(levelname)s %(asctime)s "
-           "[%(filename)s:%(lineno)d] %(message)s")
-_DATE_FORMAT = "%m-%d %H:%M:%S"
+           "[%(filename)s:%(lineno)d] %(message)s")  # 日志格式字符串
+_DATE_FORMAT = "%m-%d %H:%M:%S"  # 日期时间格式
 
 DEFAULT_LOGGING_CONFIG = {
     "formatters": {

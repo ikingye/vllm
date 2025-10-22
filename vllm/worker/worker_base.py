@@ -1,103 +1,182 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import dataclasses
-import os
-import time
-from abc import abstractmethod
-from typing import Any, Dict, List, Optional, Set, Tuple, Type, Union
+# Worker基础类模块：定义vLLM工作进程的抽象接口和基础实现
+# 该模块提供了Worker的抽象基类，定义了所有Worker必须实现的接口，
+# 包括设备初始化、模型加载、推理执行、缓存管理等核心功能
 
-import cloudpickle
-import torch
-import torch.nn as nn
+import dataclasses  # 数据类支持
+import os  # 操作系统接口
+import time  # 时间相关操作
+from abc import abstractmethod  # 抽象方法装饰器
+from typing import Any, Dict, List, Optional, Set, Tuple, Type, Union  # 类型提示
 
+import cloudpickle  # 云序列化库，用于分布式对象传输
+import torch  # PyTorch深度学习框架
+import torch.nn as nn  # PyTorch神经网络模块
+
+# vLLM配置相关导入
 from vllm.config import (ObservabilityConfig, VllmConfig,
-                         set_current_vllm_config)
-from vllm.distributed import broadcast_tensor_dict, get_pp_group, get_tp_group
-from vllm.logger import init_logger
-from vllm.lora.request import LoRARequest
-from vllm.model_executor.layers.sampler import SamplerOutput
-from vllm.sequence import ExecuteModelRequest, IntermediateTensors
+                         set_current_vllm_config)  # 配置类和设置函数
+from vllm.distributed import broadcast_tensor_dict, get_pp_group, get_tp_group  # 分布式通信
+from vllm.logger import init_logger  # 日志初始化
+from vllm.lora.request import LoRARequest  # LoRA适配器请求
+from vllm.model_executor.layers.sampler import SamplerOutput  # 采样器输出
+from vllm.sequence import ExecuteModelRequest, IntermediateTensors  # 序列执行请求和中间张量
 from vllm.utils import (enable_trace_function_call_for_thread,
                         resolve_obj_by_qualname, run_method,
                         update_environment_variables,
-                        warn_for_unimplemented_methods)
+                        warn_for_unimplemented_methods)  # 工具函数
 from vllm.worker.model_runner_base import (BroadcastableModelInput,
                                            ModelRunnerBase,
-                                           ModelRunnerInputBase)
+                                           ModelRunnerInputBase)  # 模型运行器基类
 
+# 初始化日志记录器
 logger = init_logger(__name__)
 
 
-@warn_for_unimplemented_methods
+@warn_for_unimplemented_methods  # 装饰器：对未实现的方法发出警告
 class WorkerBase:
-    """Worker interface that allows vLLM to cleanly separate implementations for
-    different hardware. Also abstracts control plane communication, e.g., to
-    communicate request metadata to other workers.
+    """Worker基础类：vLLM工作进程的抽象接口
+
+    该类定义了vLLM中所有Worker必须实现的抽象接口，允许vLLM为不同硬件平台
+    提供清晰的实现分离。同时抽象了控制平面通信，例如向其他Worker传递
+    请求元数据。
+
+    设计目标:
+        - 硬件抽象：支持GPU、CPU、TPU等不同硬件平台
+        - 分布式通信：处理多Worker之间的协调和通信
+        - 模型管理：统一的模型加载、推理和缓存管理接口
+        - 可扩展性：便于添加新的硬件平台支持
     """
 
     def __init__(
         self,
         vllm_config: VllmConfig,
     ) -> None:
+        """初始化Worker基础类
+
+        从vLLM配置中提取各种子配置，并设置当前平台信息。
+
+        参数:
+            vllm_config: vLLM的主配置对象，包含所有子配置
+        """
+        # 保存主配置对象
         self.vllm_config = vllm_config
-        self.model_config = vllm_config.model_config
-        self.cache_config = vllm_config.cache_config
-        self.lora_config = vllm_config.lora_config
-        self.load_config = vllm_config.load_config
-        self.parallel_config = vllm_config.parallel_config
-        self.scheduler_config = vllm_config.scheduler_config
-        self.device_config = vllm_config.device_config
-        self.speculative_config = vllm_config.speculative_config
-        self.observability_config = vllm_config.observability_config
-        self.kv_transfer_config = vllm_config.kv_transfer_config
-        self.compilation_config = vllm_config.compilation_config
+
+        # 提取各种子配置，便于访问
+        self.model_config = vllm_config.model_config  # 模型配置
+        self.cache_config = vllm_config.cache_config  # 缓存配置
+        self.lora_config = vllm_config.lora_config  # LoRA配置
+        self.load_config = vllm_config.load_config  # 加载配置
+        self.parallel_config = vllm_config.parallel_config  # 并行配置
+        self.scheduler_config = vllm_config.scheduler_config  # 调度器配置
+        self.device_config = vllm_config.device_config  # 设备配置
+        self.speculative_config = vllm_config.speculative_config  # 推测解码配置
+        self.observability_config = vllm_config.observability_config  # 可观测性配置
+        self.kv_transfer_config = vllm_config.kv_transfer_config  # KV传输配置
+        self.compilation_config = vllm_config.compilation_config  # 编译配置
+
+        # 获取当前平台信息
         from vllm.platforms import current_platform
         self.current_platform = current_platform
 
     def init_device(self) -> None:
-        """Initialize device state, such as loading the model or other on-device
-        memory allocations.
+        """初始化设备状态
+
+        初始化设备相关的状态，例如加载模型或进行其他设备内存分配。
+        这是Worker启动时必须调用的方法，用于准备硬件环境。
+
+        异常:
+            NotImplementedError: 子类必须实现此方法
         """
-        raise NotImplementedError
+        raise NotImplementedError  # 抽象方法，子类必须实现
 
     def initialize_cache(self, num_gpu_blocks: int,
                          num_cpu_blocks: int) -> None:
-        """Initialize the KV cache with the given size in blocks.
+        """初始化KV缓存
+
+        使用指定的块数量初始化KV缓存。GPU块用于存储活跃的KV缓存，
+        CPU块用于存储可交换的KV缓存。
+
+        参数:
+            num_gpu_blocks: GPU KV缓存的块数量
+            num_cpu_blocks: CPU KV缓存的块数量
+
+        异常:
+            NotImplementedError: 子类必须实现此方法
         """
-        raise NotImplementedError
+        raise NotImplementedError  # 抽象方法，子类必须实现
 
     def get_model(self) -> nn.Module:
-        raise NotImplementedError
+        """获取模型实例
+
+        返回当前Worker加载的模型实例。
+
+        返回:
+            nn.Module: 加载的模型实例
+
+        异常:
+            NotImplementedError: 子类必须实现此方法
+        """
+        raise NotImplementedError  # 抽象方法，子类必须实现
 
     def load_model(self) -> None:
-        """Load model onto target device."""
-        raise NotImplementedError
+        """将模型加载到目标设备上
+
+        根据配置将模型加载到指定的设备（GPU、CPU等）上，
+        并进行必要的模型优化和初始化。
+
+        异常:
+            NotImplementedError: 子类必须实现此方法
+        """
+        raise NotImplementedError  # 抽象方法，子类必须实现
 
     def execute_model(
         self,
         execute_model_req: Optional[ExecuteModelRequest] = None
     ) -> Optional[List[SamplerOutput]]:
-        raise NotImplementedError
+        """执行模型推理
+
+        执行模型的前向推理，处理给定的执行请求并返回采样输出。
+
+        参数:
+            execute_model_req: 模型执行请求，包含输入数据和配置信息
+
+        返回:
+            Optional[List[SamplerOutput]]: 采样输出列表，如果请求为空则返回None
+
+        异常:
+            NotImplementedError: 子类必须实现此方法
+        """
+        raise NotImplementedError  # 抽象方法，子类必须实现
 
     def start_worker_execution_loop(self) -> None:
-        """Execute model loop in parallel worker.
+        """启动Worker执行循环
 
-        You can stop the loop by executing a driver worker with an empty output.
-        See `stop_remote_worker_execution_loop` for more details.
+        在并行Worker中执行模型循环。该循环会持续处理推理请求，
+        直到收到停止信号。
+
+        停止方式:
+            可以通过执行一个带有空输出的驱动Worker来停止循环。
+            详见`stop_remote_worker_execution_loop`方法。
         """
+        # 在推理模式下执行循环
         with self.current_platform.inference_mode():
-            while True:
-                output = self.execute_model(execute_model_req=None)
-                if output is None:
-                    return None
+            while True:  # 无限循环处理请求
+                # Driver通过None请求触发一次迭代，返回None即意味着应退出
+                output = self.execute_model(execute_model_req=None)  # 执行模型推理
+                if output is None:  # 如果输出为None，表示收到停止信号
+                    return None  # 退出循环
 
     def determine_num_available_blocks(self) -> Tuple[int, int]:
-        """Determine the number of available blocks for the GPU KV cache and
-        swappable CPU KV cache.
+        """确定可用的缓存块数量
 
-        The implementation may run profiling or other heuristics to determine
-        the size of caches.
+        确定GPU KV缓存和可交换CPU KV缓存的可用块数量。
+        实现可能会运行性能分析或其他启发式方法来确定缓存大小。
+
+        返回:
+            Tuple[int, int]: (GPU块数量, CPU块数量)的元组
 
         Returns a Tuple[num_gpu_blocks, num_cpu_blocks], where num_gpu_blocks
         are blocks that are "active" on the device and can be appended to.
@@ -627,7 +706,7 @@ def extract_previous_hidden_states(
         data: Union[ExecuteModelRequest, Dict[str, torch.Tensor]]) -> \
             Dict[str, torch.Tensor]:
     """If data contains previous_hidden_states, extract it. This returns a dict
-    which can be used directly as additional kwargs in any following 
+    which can be used directly as additional kwargs in any following
     execute_model calls. This is used in draft models like EAGLE."""
     output = {}
 
